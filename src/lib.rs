@@ -1,9 +1,14 @@
 //! Produce and consume Laravel queue jobs on Redis from Rust.
 
 mod encrypter;
+mod payload;
 pub mod php;
 
 pub use encrypter::Encrypter;
+pub use payload::{
+    CALL_QUEUED_HANDLER, LaravelVersion, NATIVE_VERSION, NativePayload, Payload, PayloadData,
+    backoff_seconds,
+};
 
 /// What can go wrong outside a job.
 #[derive(Debug, thiserror::Error)]

@@ -1,0 +1,509 @@
+//! Job payloads: Laravel's PHP format and the native format of Laravel's Rust and Go frameworks.
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value as Json};
+
+use crate::{Encrypter, Error, Result, php};
+
+/// The `job` every object payload names: Laravel's handler for queued commands.
+pub const CALL_QUEUED_HANDLER: &str = "Illuminate\\Queue\\CallQueuedHandler@call";
+
+/// The native payload format this crate reads and writes.
+pub const NATIVE_VERSION: u32 = 1;
+
+/// The major version of the Laravel app sharing the queue. It decides the payload keys
+/// [`Payload::to_json`] writes and the default Redis key prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LaravelVersion {
+    V10 = 10,
+    V11 = 11,
+    V12 = 12,
+    V13 = 13,
+}
+
+impl LaravelVersion {
+    /// The newest version this crate knows. Its payload is a superset of the older ones, which
+    /// Laravel 10 to 12 read fine.
+    pub const LATEST: Self = Self::V13;
+
+    /// Reads `"12"` and the forms Composer prints: `"12.x"`, `"v12.3.1"`, `"^12.0"`.
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim().trim_start_matches(['v', '^', '~', '>', '=', ' ']);
+        match s.split('.').next()?.parse().ok()? {
+            10 => Some(Self::V10),
+            11 => Some(Self::V11),
+            12 => Some(Self::V12),
+            13 => Some(Self::V13),
+            _ => None,
+        }
+    }
+
+    /// The Redis key prefix a fresh app of this version uses for `APP_NAME`:
+    /// `Str::slug(APP_NAME, '_').'_database_'` in Laravel 10 and 11,
+    /// `Str::slug(APP_NAME).'-database-'` from 12. `REDIS_PREFIX` overrides it in the app. An app
+    /// upgraded from 11 keeps its old config, so check
+    /// `php artisan tinker --execute="echo config('database.redis.options.prefix');"` when in doubt.
+    pub fn redis_prefix(self, app_name: &str) -> String {
+        let sep = if self <= Self::V11 { '_' } else { '-' };
+        let name = if app_name.is_empty() {
+            "laravel"
+        } else {
+            app_name
+        };
+        format!("{}{sep}database{sep}", slug(name, sep))
+    }
+
+    /// The oldest version that writes the keys this payload carries. `None` when it isn't a
+    /// Laravel job payload. Laravel 11 only marks its payloads when the app uses the `Context`
+    /// facade, so an 11 payload often reads as 10. Both write the same payload and prefix.
+    pub fn detect(payload: &str) -> Option<Self> {
+        let keys: Map<String, Json> = serde_json::from_str(payload).ok()?;
+        keys.get("job")?;
+        let has = |names: &[&str]| names.iter().any(|n| keys.contains_key(*n));
+        let data_has_batch = keys
+            .get("data")
+            .and_then(Json::as_object)
+            .is_some_and(|d| d.contains_key("batchId"));
+        Some(
+            if has(&["countCrashesAsExceptions", "deleteWhenMissingModels"]) {
+                Self::V13
+            } else if has(&["createdAt", "delay"]) || data_has_batch {
+                Self::V12
+            } else if has(&["illuminate:log:context"]) {
+                Self::V11
+            } else {
+                Self::V10
+            },
+        )
+    }
+}
+
+/// `Str::slug` without transliteration: the other separator and whitespace become `sep`, `@`
+/// becomes `at`, anything else that isn't a letter or digit is dropped.
+fn slug(s: &str, sep: char) -> String {
+    let flip = if sep == '-' { '_' } else { '-' };
+    let s = s
+        .replace(flip, &sep.to_string())
+        .replace('@', &format!("{sep}at{sep}"))
+        .to_lowercase();
+    let mut out = String::new();
+    let mut gap = false;
+    for c in s.chars() {
+        if c == sep || c.is_whitespace() {
+            gap = true;
+        } else if c.is_alphanumeric() {
+            if gap && !out.is_empty() {
+                out.push(sep);
+            }
+            gap = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A Laravel queue payload, the JSON `Queue::createPayload` writes for a queued job.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Payload {
+    #[serde(default, deserialize_with = "nullable")]
+    pub uuid: String,
+    #[serde(default, deserialize_with = "nullable")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "nullable")]
+    pub job: String,
+    #[serde(default)]
+    pub max_tries: Option<u32>,
+    #[serde(default)]
+    pub max_exceptions: Option<u32>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub fail_on_timeout: bool,
+    /// Written by Laravel 13.
+    #[serde(default, deserialize_with = "nullable")]
+    pub count_crashes_as_exceptions: bool,
+    /// Seconds before each retry, comma-joined the way Laravel writes it: `"10"` or `"1,5,10"`.
+    /// A number or array read from JSON is joined the same way, because Laravel's worker runs
+    /// `explode(',', ...)` on it and throws on anything but a string.
+    #[serde(default, deserialize_with = "backoff")]
+    pub backoff: Option<String>,
+    #[serde(default)]
+    pub timeout: Option<u64>,
+    /// A Unix timestamp after which the job isn't retried. It replaces `max_tries`.
+    #[serde(default)]
+    pub retry_until: Option<i64>,
+    /// Written by Laravel 13.
+    #[serde(default, deserialize_with = "nullable")]
+    pub delete_when_missing_models: bool,
+    #[serde(default)]
+    pub data: PayloadData,
+    /// Written by Laravel 12+.
+    #[serde(default)]
+    pub created_at: Option<i64>,
+    /// Laravel 11+'s dehydrated `Context`.
+    #[serde(default, rename = "illuminate:log:context")]
+    pub log_context: Option<Json>,
+    /// Horizon's tags. Redis' cjson re-encodes an empty array as `{}` when a job is reserved and
+    /// released, which reads back as no tags.
+    #[serde(default, deserialize_with = "tags")]
+    pub tags: Vec<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub id: String,
+    #[serde(default, deserialize_with = "nullable")]
+    pub attempts: u32,
+    /// The dispatch delay in seconds, written by Laravel 12+. Every Laravel worker falls back to
+    /// it as the backoff when the payload has none.
+    #[serde(default)]
+    pub delay: Option<u64>,
+}
+
+/// The `data` of a [`Payload`].
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayloadData {
+    #[serde(default, deserialize_with = "nullable")]
+    pub command_name: String,
+    /// The serialized command. With `ShouldBeEncrypted` it's encrypted too.
+    #[serde(default, deserialize_with = "nullable")]
+    pub command: String,
+    /// Written by Laravel 12+. The command's own `batchId` property is what Laravel trusts.
+    #[serde(default)]
+    pub batch_id: Option<String>,
+}
+
+fn nullable<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+fn backoff<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let part = |v: &Json| v.as_str().map_or_else(|| v.to_string(), String::from);
+    Ok(match Json::deserialize(d)? {
+        Json::Null => None,
+        Json::Array(items) => Some(items.iter().map(part).collect::<Vec<_>>().join(",")),
+        other => Some(part(&other)),
+    })
+}
+
+fn tags<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match Json::deserialize(d)? {
+        Json::Array(items) => items
+            .into_iter()
+            .filter_map(|t| t.as_str().map(String::from))
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+fn object_class(command: &php::Value) -> Result<&str> {
+    match command {
+        php::Value::Object { class, .. } => Ok(class),
+        _ => Err(Error::Invalid(
+            "a queued command must be a PHP object".into(),
+        )),
+    }
+}
+
+pub(crate) fn unix_now() -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    now.as_secs() as i64
+}
+
+impl Payload {
+    /// The payload of a command object, like `dispatch(new ProcessPodcast($podcast))`. The
+    /// command's class is its display name and the handler Laravel looks up.
+    pub fn new(command: &php::Value) -> Result<Self> {
+        let class = object_class(command)?;
+        // PHP's json_encode refuses invalid UTF-8 too: encrypt commands that carry raw bytes.
+        let serialized = String::from_utf8(php::serialize(command)).map_err(|_| {
+            Error::Invalid("the serialized command is not UTF-8, which JSON can't carry".into())
+        })?;
+        Ok(Self::with_command(class, serialized))
+    }
+
+    /// The payload of a `ShouldBeEncrypted` command: `encrypt(serialize($command))`.
+    pub fn encrypted(command: &php::Value, encrypter: &Encrypter) -> Result<Self> {
+        let class = object_class(command)?;
+        let serialized = php::Value::String(php::serialize(command));
+        Ok(Self::with_command(class, encrypter.encrypt(&serialized)))
+    }
+
+    fn with_command(class: &str, command: String) -> Self {
+        Self {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            display_name: class.into(),
+            job: CALL_QUEUED_HANDLER.into(),
+            data: PayloadData {
+                command_name: class.into(),
+                command,
+                batch_id: None,
+            },
+            created_at: Some(unix_now()),
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// The command, the way `CallQueuedHandler::getCommand` reads it: unserialized when it
+    /// starts with `O:`, decrypted first otherwise.
+    pub fn command(&self, encrypter: Option<&Encrypter>) -> Result<php::Value> {
+        let command = &self.data.command;
+        if command.starts_with("O:") {
+            return Ok(php::unserialize(command.as_bytes())?);
+        }
+        let encrypter =
+            encrypter.ok_or_else(|| Error::Invalid("unable to extract job payload".into()))?;
+        match encrypter.decrypt(command)? {
+            php::Value::String(serialized) => Ok(php::unserialize(&serialized)?),
+            _ => Err(Error::Invalid(
+                "the encrypted command is not a serialized string".into(),
+            )),
+        }
+    }
+
+    /// Seconds to wait before retrying after the `attempts`-th run, like Laravel's
+    /// `Worker::calculateBackoff`: the payload's backoff, else its dispatch delay, else
+    /// `default` (`queue:work --backoff`).
+    pub fn backoff_seconds(&self, attempts: u32, default: &str) -> u64 {
+        let delay = self.delay.map(|d| d.to_string());
+        backoff_seconds(
+            self.backoff
+                .as_deref()
+                .or(delay.as_deref())
+                .unwrap_or(default),
+            attempts,
+        )
+    }
+
+    /// The JSON of this payload with the keys, in the order, that `version` writes them.
+    pub fn to_json(&self, version: LaravelVersion) -> Result<String> {
+        let v = version;
+        let mut data = vec![
+            ("commandName", json(&self.data.command_name)?),
+            ("command", json(&self.data.command)?),
+        ];
+        if v >= LaravelVersion::V12 {
+            data.push(("batchId", json(&self.data.batch_id)?));
+        }
+
+        let mut out = vec![
+            ("uuid", json(&self.uuid)?),
+            ("displayName", json(&self.display_name)?),
+            ("job", json(&self.job)?),
+            ("maxTries", json(&self.max_tries)?),
+            ("maxExceptions", json(&self.max_exceptions)?),
+            ("failOnTimeout", json(&self.fail_on_timeout)?),
+        ];
+        if v >= LaravelVersion::V13 {
+            out.push((
+                "countCrashesAsExceptions",
+                json(&self.count_crashes_as_exceptions)?,
+            ));
+        }
+        out.push(("backoff", json(&self.backoff)?));
+        out.push(("timeout", json(&self.timeout)?));
+        out.push(("retryUntil", json(&self.retry_until)?));
+        if v >= LaravelVersion::V13 {
+            out.push((
+                "deleteWhenMissingModels",
+                json(&self.delete_when_missing_models)?,
+            ));
+        }
+        out.push(("data", object(data)));
+        if let Some(created_at) = self.created_at.filter(|_| v >= LaravelVersion::V12) {
+            out.push(("createdAt", json(&created_at)?));
+        }
+        if let Some(context) = self
+            .log_context
+            .as_ref()
+            .filter(|_| v >= LaravelVersion::V11)
+        {
+            out.push(("illuminate:log:context", json(context)?));
+        }
+        // Not Laravel's own: Horizon adds tags and laravel-queue-go always wrote them.
+        out.push(("tags", json(&self.tags)?));
+        out.push(("id", json(&self.id)?));
+        out.push(("attempts", json(&self.attempts)?));
+        if v >= LaravelVersion::V12 {
+            out.push(("delay", json(&self.delay)?));
+        }
+        Ok(object(out))
+    }
+}
+
+fn json(value: &impl Serialize) -> Result<String> {
+    Ok(serde_json::to_string(value)?)
+}
+
+fn object(fields: Vec<(&str, String)>) -> String {
+    let fields: Vec<String> = fields
+        .into_iter()
+        .map(|(k, v)| format!("\"{k}\":{v}"))
+        .collect();
+    format!("{{{}}}", fields.join(","))
+}
+
+/// The `attempts`-th entry of a comma-joined backoff (1-based) or the last one when there are
+/// fewer. Each entry is cast like PHP's `(int)`, so anything unparsable counts as 0.
+pub fn backoff_seconds(backoff: &str, attempts: u32) -> u64 {
+    let parts: Vec<&str> = backoff.split(',').collect();
+    let part = parts
+        .get(attempts.saturating_sub(1) as usize)
+        .or(parts.last())
+        .copied()
+        .unwrap_or("");
+    part.trim().parse::<f64>().map_or(0, |s| s.max(0.0) as u64)
+}
+
+/// A job as Laravel's Rust and Go frameworks queue it (payload format 1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativePayload {
+    pub version: u32,
+    pub id: String,
+    /// The name the job is registered under.
+    pub job: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// The job's fields.
+    pub data: Json,
+    /// Log context the dispatcher carried, restored on each run.
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Map::is_empty"
+    )]
+    pub context: Map<String, Json>,
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Map::is_empty"
+    )]
+    pub hidden_context: Map<String, Json>,
+    /// Unix seconds.
+    pub dispatched_at: i64,
+}
+
+impl NativePayload {
+    /// A payload for the job registered as `job`, with `data` as its fields.
+    pub fn new(job: &str, data: &impl Serialize) -> Result<Self> {
+        Ok(Self {
+            version: NATIVE_VERSION,
+            id: uuid::Uuid::now_v7().to_string(),
+            job: job.into(),
+            display_name: None,
+            data: serde_json::to_value(data)?,
+            context: Map::new(),
+            hidden_context: Map::new(),
+            dispatched_at: unix_now(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload() -> Payload {
+        Payload {
+            uuid: "u".into(),
+            display_name: "App\\Jobs\\Ping".into(),
+            job: CALL_QUEUED_HANDLER.into(),
+            data: PayloadData {
+                command_name: "App\\Jobs\\Ping".into(),
+                command: "O:0".into(),
+                batch_id: None,
+            },
+            created_at: Some(1),
+            id: "i".into(),
+            delay: Some(5),
+            backoff: Some("1,5".into()),
+            ..Payload::default()
+        }
+    }
+
+    #[test]
+    fn key_order_per_version() {
+        let p = payload();
+        assert_eq!(
+            p.to_json(LaravelVersion::V10).unwrap(),
+            r#"{"uuid":"u","displayName":"App\\Jobs\\Ping","job":"Illuminate\\Queue\\CallQueuedHandler@call","maxTries":null,"maxExceptions":null,"failOnTimeout":false,"backoff":"1,5","timeout":null,"retryUntil":null,"data":{"commandName":"App\\Jobs\\Ping","command":"O:0"},"tags":[],"id":"i","attempts":0}"#
+        );
+        assert_eq!(
+            p.to_json(LaravelVersion::V13).unwrap(),
+            r#"{"uuid":"u","displayName":"App\\Jobs\\Ping","job":"Illuminate\\Queue\\CallQueuedHandler@call","maxTries":null,"maxExceptions":null,"failOnTimeout":false,"countCrashesAsExceptions":false,"backoff":"1,5","timeout":null,"retryUntil":null,"deleteWhenMissingModels":false,"data":{"commandName":"App\\Jobs\\Ping","command":"O:0","batchId":null},"createdAt":1,"tags":[],"id":"i","attempts":0,"delay":5}"#
+        );
+        for v in [
+            LaravelVersion::V10,
+            LaravelVersion::V12,
+            LaravelVersion::V13,
+        ] {
+            assert_eq!(LaravelVersion::detect(&p.to_json(v).unwrap()), Some(v));
+            let back: Payload = serde_json::from_str(&p.to_json(v).unwrap()).unwrap();
+            assert_eq!(back.backoff.as_deref(), Some("1,5"));
+        }
+        assert_eq!(LaravelVersion::detect(r#"{"uuid":"x"}"#), None);
+        assert_eq!(
+            LaravelVersion::detect(r#"{"job":"x","illuminate:log:context":{}}"#),
+            Some(LaravelVersion::V11)
+        );
+    }
+
+    #[test]
+    fn reads_every_backoff_shape_and_cjson_tags() {
+        let read = |json: &str| serde_json::from_str::<Payload>(json).unwrap();
+        assert_eq!(
+            read(r#"{"backoff":[1,5,10]}"#).backoff.as_deref(),
+            Some("1,5,10")
+        );
+        assert_eq!(read(r#"{"backoff":10}"#).backoff.as_deref(), Some("10"));
+        assert_eq!(read(r#"{"backoff":null,"tags":{}}"#).backoff, None);
+        assert_eq!(read(r#"{"tags":["a"],"displayName":null}"#).tags, ["a"]);
+    }
+
+    #[test]
+    fn backoff_follows_calculate_backoff() {
+        assert_eq!(backoff_seconds("1,5,10", 1), 1);
+        assert_eq!(backoff_seconds("1,5,10", 3), 10);
+        assert_eq!(backoff_seconds("1,5,10", 9), 10);
+        assert_eq!(backoff_seconds("x", 1), 0);
+        let mut p = payload();
+        assert_eq!(p.backoff_seconds(2, "0"), 5);
+        p.backoff = None;
+        assert_eq!(p.backoff_seconds(2, "0"), 5, "falls back to delay");
+        p.delay = None;
+        assert_eq!(p.backoff_seconds(2, "3"), 3, "falls back to the worker's");
+    }
+
+    #[test]
+    fn versions_and_prefixes() {
+        assert_eq!(LaravelVersion::parse("v12.3.1"), Some(LaravelVersion::V12));
+        assert_eq!(LaravelVersion::parse("^11.0"), Some(LaravelVersion::V11));
+        assert_eq!(LaravelVersion::parse("9"), None);
+        assert_eq!(LaravelVersion::V13.redis_prefix(""), "laravel-database-");
+        assert_eq!(
+            LaravelVersion::V10.redis_prefix("My App"),
+            "my_app_database_"
+        );
+        assert_eq!(
+            LaravelVersion::V12.redis_prefix("My_App"),
+            "my-app-database-"
+        );
+        assert_eq!(
+            LaravelVersion::V12.redis_prefix("Foo.Bar@Baz"),
+            "foobar-at-baz-database-"
+        );
+    }
+
+    #[test]
+    fn commands_plain_and_encrypted() {
+        let cmd = php::Value::object("App\\Jobs\\Ping", [("n", php::Value::Int(1))]);
+        let p = Payload::new(&cmd).unwrap();
+        assert_eq!(p.command(None).unwrap(), cmd);
+        let e = Encrypter::new(&[3; 32], "aes-256-cbc").unwrap();
+        let p = Payload::encrypted(&cmd, &e).unwrap();
+        assert_eq!(p.display_name, "App\\Jobs\\Ping");
+        assert!(p.command(None).is_err());
+        assert_eq!(p.command(Some(&e)).unwrap(), cmd);
+        assert!(Payload::new(&php::Value::Int(1)).is_err());
+    }
+}
