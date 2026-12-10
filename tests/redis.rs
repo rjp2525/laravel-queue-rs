@@ -474,16 +474,21 @@ async fn graceful_shutdown_finishes_running_jobs() {
         },
     );
     let seen = log.clone();
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let starts = started.clone();
     worker.on("App\\Jobs\\Ping", move |_| {
-        let seen = seen.clone();
+        let (seen, starts) = (seen.clone(), starts.clone());
         async move {
+            starts.add_permits(1);
             tokio::time::sleep(Duration::from_millis(400)).await;
             seen.lock().unwrap().push("done".into());
             Ok(())
         }
     });
     worker
-        .run(tokio::time::sleep(Duration::from_millis(100)))
+        .run(async move {
+            let _ = started.acquire_many(2).await;
+        })
         .await;
     assert_eq!(
         log.lock().unwrap().len(),
