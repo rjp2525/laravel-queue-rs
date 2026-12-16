@@ -88,6 +88,8 @@ The worker continues native chains. Laravel Go and Laravel Rust store chains in 
 
 `php::serialize` and `php::unserialize` match PHP byte for byte, floats included. They handle arrays, objects with mangled private and protected properties, enums, `r:` and `R:` references and `Serializable` objects. `ModelIdentifier` reads and writes what `SerializesModels` stores.
 
+A `Serializable` object (`C:`) keeps its payload byte for byte, so it serializes back the same. When the payload is one serialized value, which it is for classes that call `serialize()` inside `serialize()`, `value` holds it decoded. It shares the outer reference slots the way PHP does. `php::DateTime` reads Carbon and `DateTime` objects into their parts and writes them back. It gives a `SystemTime` when the zone is an offset or UTC, since Rust has no time zone database without another crate. `Value::collection_items` returns the items of a Laravel or Eloquent collection.
+
 ```rust
 let value = php::unserialize(br#"a:2:{s:1:"7";d:0.1;i:1;E:11:"Suit:Hearts";}"#)?;
 assert_eq!(php::serialize(&value), br#"a:2:{i:7;d:0.1;i:1;E:11:"Suit:Hearts";}"#);
