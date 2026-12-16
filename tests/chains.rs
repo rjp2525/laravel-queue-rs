@@ -86,7 +86,7 @@ async fn continues_laravel_go_and_laravel_rust_chains() {
 }
 
 #[tokio::test]
-async fn fails_a_chain_that_continues_with_a_batch() {
+async fn fails_a_chain_that_continues_with_a_batch_without_batches() {
     let Some(client) = client().await else {
         eprintln!("skipped: Redis is not reachable");
         return;
@@ -96,5 +96,68 @@ async fn fails_a_chain_that_continues_with_a_batch() {
     let (ran, failed) = run_chain(&client, stored, &queue).await;
     assert_eq!(ran, ["first"]);
     assert_eq!(failed.len(), 1);
-    assert!(failed[0].contains("batches in chains"), "{}", failed[0]);
+    assert!(failed[0].contains("keeps no batches"), "{}", failed[0]);
+}
+
+#[tokio::test]
+async fn fails_a_batched_job_without_batches() {
+    let Some(client) = client().await else {
+        eprintln!("skipped: Redis is not reachable");
+        return;
+    };
+    let queue = format!("lqrs-test-{}", uuid::Uuid::new_v4().simple());
+    let stored =
+        r#"{"version":1,"id":"b","job":"first","data":null,"dispatched_at":1,"batch":"batch-1"}"#;
+    let (ran, failed) = run_chain(&client, stored, &queue).await;
+    assert!(ran.is_empty(), "{ran:?}");
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].contains("keeps no batches"), "{}", failed[0]);
+}
+
+#[tokio::test]
+async fn calls_a_chains_catch_callbacks_when_a_job_fails() {
+    let Some(client) = client().await else {
+        eprintln!("skipped: Redis is not reachable");
+        return;
+    };
+    let queue = format!("lqrs-test-{}", uuid::Uuid::new_v4().simple());
+    let native = Arc::new(NativeQueue::connect(client, None).await.unwrap());
+    let stored = r#"{"version":1,"id":"a","job":"broken","data":null,"dispatched_at":1,"chain":{"jobs":[{"id":"n","job":"second","data":null}],"catch":[{"id":"c","job":"on_catch","data":{"x":1}},{"callback":"missing","data":null}]}}"#;
+    native.push(&queue, stored, Duration::ZERO).await.unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut worker = Worker::new(
+        native,
+        WorkerOptions {
+            queue,
+            stop_when_empty: true,
+            sleep: Duration::from_millis(50),
+            ..WorkerOptions::default()
+        },
+    );
+    worker.on("broken", |_| async { Err("boom".into()) });
+    let seen = calls.clone();
+    worker.on_callback("on_catch", move |call| {
+        let seen = seen.clone();
+        async move {
+            let call = (
+                call.method,
+                call.data.clone(),
+                call.error.clone(),
+                call.batch.is_none(),
+            );
+            seen.lock().unwrap().push(call);
+            Ok(())
+        }
+    });
+    worker.run(std::future::pending()).await;
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        [(
+            "catch",
+            serde_json::json!({"x": 1}),
+            Some("boom".to_owned()),
+            true
+        )]
+    );
 }

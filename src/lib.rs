@@ -30,9 +30,12 @@
 
 #[cfg(feature = "database")]
 mod batch;
+mod chain;
 #[cfg(feature = "database")]
 mod database;
 mod encrypter;
+#[cfg(feature = "database")]
+mod native_batches;
 mod payload;
 pub mod php;
 mod queue;
@@ -46,7 +49,10 @@ pub use ::sqlx;
 
 #[cfg(feature = "database")]
 pub use batch::{Batch, Batches};
+pub use chain::{Call, NativeBatch};
 pub use encrypter::Encrypter;
+#[cfg(feature = "database")]
+pub use native_batches::NativeBatches;
 pub use payload::{
     CALL_QUEUED_HANDLER, LaravelVersion, NATIVE_VERSION, NativePayload, Payload, PayloadData,
     backoff_seconds,

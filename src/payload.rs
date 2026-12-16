@@ -170,7 +170,9 @@ pub struct PayloadData {
     pub batch_id: Option<String>,
 }
 
-fn nullable<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+pub(crate) fn nullable<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
+    d: D,
+) -> Result<T, D::Error> {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
@@ -399,54 +401,6 @@ impl NativePayload {
     }
 }
 
-/// The queue and payload of the next job in a native job's chain, if there is one. Laravel Go
-/// nests each step as `{"job":{...}}` and Laravel Rust stores it flat. The rest of the chain is
-/// copied as stored, so the framework that wrote it can still read it.
-pub(crate) fn next_in_chain(body: &str, queue: &str) -> Result<Option<(String, String)>> {
-    let stored: Map<String, Json> = serde_json::from_str(body)?;
-    let Some(Json::Object(mut chain)) = stored.get("chain").cloned() else {
-        return Ok(None);
-    };
-    let mut jobs = match chain.remove("jobs") {
-        Some(Json::Array(jobs)) if !jobs.is_empty() => jobs,
-        _ => return Ok(None),
-    };
-    let first = jobs.remove(0);
-    if first.get("batch").is_some() {
-        return Err(Error::Invalid("batches in chains aren't supported".into()));
-    }
-    let link = match first.get("job") {
-        Some(nested @ Json::Object(_)) => nested.clone(),
-        _ => first,
-    };
-    let (Some(Json::String(_)), Some(Json::String(_))) = (link.get("id"), link.get("job")) else {
-        return Err(Error::Invalid("a chained job has no id or name".into()));
-    };
-
-    let mut next = Map::new();
-    next.insert("version".into(), NATIVE_VERSION.into());
-    for key in ["id", "job", "data", "debounce_id"] {
-        if let Some(value) = link.get(key) {
-            next.insert(key.into(), value.clone());
-        }
-    }
-    next.entry("data").or_insert(Json::Null);
-    next.insert("dispatched_at".into(), unix_now().into());
-    for key in ["context", "hidden_context", "group"] {
-        if let Some(value) = stored.get(key) {
-            next.insert(key.into(), value.clone());
-        }
-    }
-    let next_queue = chain
-        .get("queue")
-        .and_then(Json::as_str)
-        .unwrap_or(queue)
-        .to_owned();
-    chain.insert("jobs".into(), Json::Array(jobs));
-    next.insert("chain".into(), Json::Object(chain));
-    Ok(Some((next_queue, serde_json::to_string(&next)?)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,53 +421,6 @@ mod tests {
             backoff: Some("1,5".into()),
             ..Payload::default()
         }
-    }
-
-    #[test]
-    fn next_in_chain_reads_both_shapes() {
-        let go = r#"{"version":1,"id":"a","job":"first","data":{},"dispatched_at":1,"context":{"user":7},"group":"g","batch":"b","chain":{"jobs":[{"job":{"id":"n","job":"second","data":{"x":1}}},{"job":{"id":"m","job":"third","data":null}}],"queue":"chains","catch":[{"id":"c","job":"catch","data":null}]}}"#;
-        let (queue, next) = next_in_chain(go, "default").unwrap().unwrap();
-        assert_eq!(queue, "chains");
-        let next: Json = serde_json::from_str(&next).unwrap();
-        assert_eq!(next["id"], "n");
-        assert_eq!(next["job"], "second");
-        assert_eq!(next["data"], serde_json::json!({"x": 1}));
-        assert_eq!(next["context"], serde_json::json!({"user": 7}));
-        assert_eq!(next["group"], "g");
-        assert!(next.get("batch").is_none());
-        assert_eq!(
-            next["chain"],
-            serde_json::json!({"jobs":[{"job":{"id":"m","job":"third","data":null}}],"queue":"chains","catch":[{"id":"c","job":"catch","data":null}]})
-        );
-
-        let rust = r#"{"version":1,"id":"a","job":"first","data":{},"dispatched_at":1,"chain":{"jobs":[{"id":"n","job":"second","data":{"x":1},"debounce_id":"d"},{"id":"m","job":"third","data":null}]}}"#;
-        let (queue, next) = next_in_chain(rust, "default").unwrap().unwrap();
-        assert_eq!(queue, "default");
-        let next: Json = serde_json::from_str(&next).unwrap();
-        assert_eq!(next["job"], "second");
-        assert_eq!(next["debounce_id"], "d");
-        assert_eq!(
-            next["chain"],
-            serde_json::json!({"jobs":[{"id":"m","job":"third","data":null}]})
-        );
-    }
-
-    #[test]
-    fn next_in_chain_ends_or_refuses() {
-        assert!(next_in_chain(r#"{"id":"a"}"#, "q").unwrap().is_none());
-        assert!(
-            next_in_chain(r#"{"chain":{"jobs":[],"queue":"x"}}"#, "q")
-                .unwrap()
-                .is_none()
-        );
-        assert!(matches!(
-            next_in_chain(r#"{"chain":{"jobs":[{"batch":{"id":"b"}}]}}"#, "q"),
-            Err(Error::Invalid(_))
-        ));
-        assert!(matches!(
-            next_in_chain(r#"{"chain":{"jobs":[{"job":{"data":null}}]}}"#, "q"),
-            Err(Error::Invalid(_))
-        ));
     }
 
     #[test]
