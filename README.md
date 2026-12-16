@@ -67,6 +67,32 @@ let encrypter = Encrypter::from_app_key(&std::env::var("APP_KEY")?, "aes-256-cbc
 let options = WorkerOptions { encrypter: Some(encrypter), ..WorkerOptions::default() };
 ```
 
+## Middleware and events
+
+Middleware wrap every handler, like a job's `middleware()`. Call `next.run(job)` to go on or return without it to skip the job. `middleware` has `without_overlapping`, `unique`, `rate_limited` and `throttles_exceptions`. They keep their state in Redis under the same keys as laravel-queue-go, so Go and Rust workers share it.
+
+```rust
+let conn = client.get_multiplexed_async_connection().await?;
+worker.middleware(middleware::without_overlapping(conn.clone(), |job| job.name().into(), Duration::from_secs(300)));
+worker.middleware(middleware::rate_limited(conn, "mailgun", 100, Duration::from_secs(60)));
+worker.middleware(|job, next| async move {
+    let started = std::time::Instant::now();
+    let result = next.run(job).await;
+    println!("took {:?}", started.elapsed());
+    result
+});
+```
+
+`on_event` hears what Laravel's queue events say: `JobProcessing`, `JobProcessed`, `JobExceptionOccurred`, `JobReleasedAfterError`, `JobFailed` and `WorkerStopping`. A `JobError::Release` or `JobError::Fail` isn't an exception, so it doesn't count toward `JobExceptionOccurred` or `throttles_exceptions`.
+
+```rust
+worker.on_event(|event| {
+    if let Event::JobFailed(job, error) = event {
+        eprintln!("{} failed: {error}", job.name());
+    }
+});
+```
+
 ## Laravel's Rust and Go frameworks
 
 ```rust
@@ -97,7 +123,7 @@ The decoder takes PHP's checks on untrusted input. Lengths and counts have to fi
 
 ## What it leaves out
 
-Job middleware, batches, Laravel PHP chains (the worker doesn't dispatch the next job of one), unique and overlapping locks, `maxExceptions`, events, a `failed_jobs` table and Redis Cluster. Use `on_failed` to record failures wherever you keep them.
+Batches, Laravel PHP chains (the worker doesn't dispatch the next job of one), the unique and overlapping locks of PHP workers, `maxExceptions`, a `failed_jobs` table and Redis Cluster. The middleware keep their own keys, so they don't coordinate with Laravel's PHP middleware. There's no timeout middleware since the worker enforces timeouts itself. Use `on_failed` to record failures wherever you keep them.
 
 ## Tests
 

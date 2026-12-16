@@ -29,6 +29,7 @@
 //! ```
 
 mod encrypter;
+pub mod middleware;
 mod payload;
 pub mod php;
 mod queue;
@@ -44,7 +45,8 @@ pub use payload::{
 };
 pub use queue::{LEASE, LaravelConfig, LaravelQueue, NativeQueue};
 pub use worker::{
-    BoxError, Driver, Job, JobError, JobKind, JobOptions, Reserved, Worker, WorkerOptions,
+    BoxError, Driver, Event, Job, JobError, JobKind, JobOptions, Next, Reserved, Worker,
+    WorkerOptions,
 };
 
 /// What can go wrong outside a job.

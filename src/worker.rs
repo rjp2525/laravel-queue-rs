@@ -195,8 +195,38 @@ impl Default for WorkerOptions {
 }
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
-type Handler = Arc<dyn Fn(Arc<Job>) -> BoxFuture<Result<(), JobError>> + Send + Sync>;
+type Run = BoxFuture<Result<(), JobError>>;
+type Handler = Arc<dyn Fn(Arc<Job>) -> Run + Send + Sync>;
 type FailedHandler = Arc<dyn Fn(Arc<Job>, JobError) -> BoxFuture<()> + Send + Sync>;
+type Middleware = Arc<dyn Fn(Arc<Job>, Next) -> Run + Send + Sync>;
+type Listener = Arc<dyn Fn(&Event) + Send + Sync>;
+
+/// The rest of a middleware chain: the next middleware, then the handler.
+pub struct Next(Box<dyn FnOnce(Arc<Job>) -> Run + Send>);
+
+impl Next {
+    /// Runs the rest of the chain.
+    pub async fn run(self, job: Arc<Job>) -> Result<(), JobError> {
+        (self.0)(job).await
+    }
+}
+
+/// What happened in a [`Worker`], for [`Worker::on_event`].
+#[derive(Debug)]
+pub enum Event<'a> {
+    /// The job is about to run.
+    JobProcessing(&'a Job),
+    /// The job ran and was deleted, after this long.
+    JobProcessed(&'a Job, Duration),
+    /// A run returned [`JobError::Failed`], timed out or panicked.
+    JobExceptionOccurred(&'a Job, &'a JobError),
+    /// The failed run was put back to be retried after its backoff.
+    JobReleasedAfterError(&'a Job, &'a JobError),
+    /// The job failed for good and was removed from the queue.
+    JobFailed(&'a Job, &'a JobError),
+    /// The worker stopped and its running jobs have finished.
+    WorkerStopping,
+}
 
 /// How often a running job's reservation is renewed, as Laravel's Rust framework does.
 const HEARTBEAT: Duration = Duration::from_secs(15);
@@ -208,6 +238,8 @@ pub struct Worker<D> {
     options: WorkerOptions,
     handlers: HashMap<String, (Option<JobOptions>, Handler)>,
     failed: Option<FailedHandler>,
+    middleware: Vec<Middleware>,
+    listeners: Vec<Listener>,
 }
 
 impl<D: Driver> Worker<D> {
@@ -218,6 +250,8 @@ impl<D: Driver> Worker<D> {
             options,
             handlers: HashMap::new(),
             failed: None,
+            middleware: Vec::new(),
+            listeners: Vec::new(),
         }
     }
 
@@ -255,6 +289,42 @@ impl<D: Driver> Worker<D> {
     {
         self.failed = Some(Arc::new(move |job, error| Box::pin(callback(job, error))));
         self
+    }
+
+    /// Runs `middleware` around every handler, like a job's `middleware()`. It calls
+    /// [`Next::run`] to go on, or returns without doing so to skip the job. The first one added
+    /// runs outermost. [`middleware`](crate::middleware) has Laravel's common ones.
+    pub fn middleware<F, Fut>(&mut self, middleware: F) -> &mut Self
+    where
+        F: Fn(Arc<Job>, Next) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), JobError>> + Send + 'static,
+    {
+        self.middleware
+            .push(Arc::new(move |job, next| Box::pin(middleware(job, next))));
+        self
+    }
+
+    /// Calls `listener` with each [`Event`], like Laravel's queue events. It runs on the worker's
+    /// task, so keep it quick.
+    pub fn on_event(&mut self, listener: impl Fn(&Event) + Send + Sync + 'static) -> &mut Self {
+        self.listeners.push(Arc::new(listener));
+        self
+    }
+
+    fn fire(&self, event: Event) {
+        for listener in &self.listeners {
+            listener(&event);
+        }
+    }
+
+    /// The handler wrapped in the middleware.
+    fn through(&self, job: Arc<Job>, handler: Handler) -> Run {
+        let mut next = Next(Box::new(move |job| handler(job)));
+        for middleware in self.middleware.iter().rev() {
+            let (middleware, inner) = (middleware.clone(), next);
+            next = Next(Box::new(move |job| middleware(job, inner)));
+        }
+        (next.0)(job)
     }
 
     /// Runs jobs until `shutdown` resolves (or the queue is empty with `stop_when_empty`), then
@@ -301,9 +371,11 @@ impl<D: Driver> Worker<D> {
             }
         }
         while running.join_next().await.is_some() {}
+        worker.fire(Event::WorkerStopping);
     }
 
     async fn process(&self, reserved: Reserved) {
+        let start = std::time::Instant::now();
         let job = match self.read(&reserved) {
             (job, None) => Arc::new(job),
             (job, Some(error)) => {
@@ -312,6 +384,7 @@ impl<D: Driver> Worker<D> {
                     .await;
             }
         };
+        self.fire(Event::JobProcessing(&job));
         let Some((options, handler)) = self.handler(&job) else {
             let error = format!("no handler is registered for {}", job.name());
             return self
@@ -326,7 +399,7 @@ impl<D: Driver> Worker<D> {
                 .await;
         }
 
-        let mut task = tokio::spawn(handler(job.clone()));
+        let mut task = tokio::spawn(self.through(job.clone(), handler));
         let mut timed_out = false;
         let result = tokio::select! {
             joined = &mut task => joined.unwrap_or_else(|e| Err(format!("the handler panicked: {e}").into())),
@@ -338,9 +411,16 @@ impl<D: Driver> Worker<D> {
             () = self.heartbeat(&reserved) => unreachable!("the heartbeat never ends"),
         };
 
+        if let Err(error @ JobError::Failed(_)) = &result {
+            self.fire(Event::JobExceptionOccurred(&job, error));
+        }
         let outcome = match result {
             Ok(()) => match self.continue_chain(&job).await {
-                Ok(()) => self.driver.delete(&reserved).await,
+                Ok(()) => {
+                    let deleted = self.driver.delete(&reserved).await;
+                    self.fire(Event::JobProcessed(&job, start.elapsed()));
+                    deleted
+                }
                 Err(error @ crate::Error::Invalid(_)) => {
                     let error = format!("the chain of {} can't continue: {error}", job.name());
                     return self
@@ -356,10 +436,13 @@ impl<D: Driver> Worker<D> {
             {
                 return self.fail(&reserved, job, error).await;
             }
-            Err(_) => {
-                self.driver
+            Err(error) => {
+                let released = self
+                    .driver
                     .release(&reserved, Duration::from_secs(limits.backoff))
-                    .await
+                    .await;
+                self.fire(Event::JobReleasedAfterError(&job, &error));
+                released
             }
         };
         if let Err(e) = outcome {
@@ -485,6 +568,7 @@ impl<D: Driver> Worker<D> {
                 job.name()
             );
         }
+        self.fire(Event::JobFailed(&job, &error));
         if let Some(failed) = &self.failed {
             failed(job, error).await;
         }
