@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 use crate::payload::{
     NATIVE_VERSION, NativePayload, Payload, backoff_seconds, next_in_chain, unix_now,
 };
-use crate::{Encrypter, Result, php};
+use crate::{CALL_QUEUED_CLOSURE, Closure, Encrypter, Result, php};
 
 /// A queue a [`Worker`] takes jobs from: [`LaravelQueue`](crate::LaravelQueue) or
 /// [`NativeQueue`](crate::NativeQueue).
@@ -96,6 +96,12 @@ impl Job {
             JobKind::Laravel { command, .. } => Some(command),
             _ => None,
         }
+    }
+
+    /// The closure of a job dispatched with `dispatch(function () { ... })`, checked against
+    /// the `APP_KEY` like [`Closure::from_command`] does.
+    pub fn closure(&self, encrypter: Option<&Encrypter>) -> Result<Closure> {
+        Closure::from_command(self.command().unwrap_or(&php::Value::Null), encrypter)
     }
 
     /// The fields of a native job.
@@ -222,7 +228,9 @@ impl<D: Driver> Worker<D> {
     }
 
     /// Handles the jobs named `name`: a command class such as `App\Jobs\ProcessPodcast` for
-    /// Laravel jobs (its `displayName` works too), the registered job name for native ones.
+    /// Laravel jobs (its `displayName` works too), the registered job name for native ones. A
+    /// queued closure named with `->name('ship-order')` goes to the handler for `ship-order`,
+    /// once its signature checks out.
     pub fn on<F, Fut>(&mut self, name: &str, handler: F) -> &mut Self
     where
         F: Fn(Arc<Job>) -> Fut + Send + Sync + 'static,
@@ -437,6 +445,23 @@ impl<D: Driver> Worker<D> {
     }
 
     fn handler(&self, job: &Job) -> Option<(Option<JobOptions>, Handler)> {
+        let closure_name = job
+            .command()
+            .filter(|c| c.class() == Some(CALL_QUEUED_CLOSURE))
+            .and_then(|c| c.get("name")?.as_str())
+            .filter(|name| !name.is_empty());
+        if let Some((options, handler)) = closure_name.and_then(|name| self.handlers.get(name)) {
+            let (handler, encrypter) = (handler.clone(), self.options.encrypter.clone());
+            let checked: Handler = Arc::new(move |job: Arc<Job>| {
+                let closure = job.closure(encrypter.as_ref());
+                let handler = handler.clone();
+                Box::pin(async move {
+                    closure?;
+                    handler(job).await
+                })
+            });
+            return Some((options.clone(), checked));
+        }
         let display_name = match &job.kind {
             JobKind::Laravel { payload, .. } => Some(payload.display_name.as_str()),
             _ => None,

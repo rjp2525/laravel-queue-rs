@@ -28,6 +28,7 @@
 //! # }
 //! ```
 
+mod closure;
 mod encrypter;
 mod payload;
 pub mod php;
@@ -37,6 +38,7 @@ mod worker;
 /// The redis crate this one is built on, for its `Client`.
 pub use ::redis;
 
+pub use closure::{CALL_QUEUED_CLOSURE, Closure};
 pub use encrypter::Encrypter;
 pub use payload::{
     CALL_QUEUED_HANDLER, LaravelVersion, NATIVE_VERSION, NativePayload, Payload, PayloadData,

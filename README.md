@@ -67,6 +67,22 @@ let encrypter = Encrypter::from_app_key(&std::env::var("APP_KEY")?, "aes-256-cbc
 let options = WorkerOptions { encrypter: Some(encrypter), ..WorkerOptions::default() };
 ```
 
+### Queued closures
+
+Rust can't run a closure from `dispatch(function () { ... })`, but it can read one. `job.closure(Some(&encrypter))` returns its name, PHP source, `use` variables, scope and bound `$this`. Like Laravel it checks the signature with the current `APP_KEY` and refuses an unsigned closure when there is a key. Name the closure in PHP with `->name('ship-order')` and the worker sends it to the handler for `ship-order`, after checking its signature against `WorkerOptions::encrypter`:
+
+```rust
+worker.on("ship-order", move |job| {
+    let encrypter = encrypter.clone();
+    async move {
+        let closure = job.closure(Some(&encrypter))?;
+        let order = closure.uses.get("order").and_then(|o| o.as_str());
+        println!("shipping {order:?}");
+        Ok(())
+    }
+});
+```
+
 ## Laravel's Rust and Go frameworks
 
 ```rust
