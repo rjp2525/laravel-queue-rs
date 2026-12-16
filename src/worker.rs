@@ -196,6 +196,9 @@ pub struct WorkerOptions {
     /// The app's cache. With it the worker stops after `php artisan queue:restart` and leaves
     /// a queue alone while `queue:pause` holds it, like `queue:work`.
     pub cache: Option<Cache>,
+    /// The job classes that implement `ShouldBeUniqueUntilProcessing`, whose lock is released
+    /// before the handler runs. The payload doesn't say which ones do.
+    pub unique_until_processing: Vec<String>,
 }
 
 impl Default for WorkerOptions {
@@ -213,6 +216,7 @@ impl Default for WorkerOptions {
             #[cfg(feature = "database")]
             native_failed_jobs: None,
             cache: None,
+            unique_until_processing: Vec::new(),
         }
     }
 }
@@ -382,6 +386,15 @@ impl<D: Driver> Worker<D> {
                 .await;
         }
 
+        let until_processing = self.unique_until_processing(&job);
+        // CallQueuedHandler::uniqueJobLockShouldBeReleased: a retry without a recorded owner
+        // leaves the lock alone, since it may belong to a newer dispatch by then.
+        if until_processing
+            && (job.attempts <= 1 || unique_lock(&job).is_some_and(|(_, owner)| owner.is_some()))
+        {
+            self.release_unique_lock(&job).await;
+        }
+
         let mut task = tokio::spawn(handler(job.clone()));
         let mut timed_out = false;
         let result = tokio::select! {
@@ -395,7 +408,7 @@ impl<D: Driver> Worker<D> {
         };
 
         let outcome = match result {
-            Ok(()) => match self.continue_chain(&job).await {
+            Ok(()) => match self.release_after_success(&job, until_processing).await {
                 Ok(()) => self.driver.delete(&reserved).await,
                 Err(error @ crate::Error::Invalid(_)) => {
                     let error = format!("the chain of {} can't continue: {error}", job.name());
@@ -461,6 +474,34 @@ impl<D: Driver> Worker<D> {
                 );
                 false
             }
+        }
+    }
+
+    async fn release_after_success(&self, job: &Job, until_processing: bool) -> Result<()> {
+        if !until_processing {
+            self.release_unique_lock(job).await;
+        }
+        self.continue_chain(job).await
+    }
+
+    fn unique_until_processing(&self, job: &Job) -> bool {
+        self.options
+            .unique_until_processing
+            .iter()
+            .any(|class| class == job.name())
+    }
+
+    /// `CallQueuedHandler::ensureUniqueJobLockIsReleased`: the owner's lock when Laravel recorded
+    /// one, any holder's otherwise.
+    async fn release_unique_lock(&self, job: &Job) {
+        let (Some(cache), Some((key, owner))) = (&self.options.cache, unique_lock(job)) else {
+            return;
+        };
+        if let Err(e) = cache.release_lock(&key, owner.as_deref()).await {
+            eprintln!(
+                "laravel-queue: releasing the unique lock of {} failed: {e}",
+                job.name()
+            );
         }
     }
 
@@ -614,10 +655,31 @@ impl<D: Driver> Worker<D> {
                 );
             }
         }
+        // CallQueuedHandler::failed
+        if !self.unique_until_processing(&job) {
+            self.release_unique_lock(&job).await;
+        }
         if let Some(failed) = &self.failed {
             failed(job, error).await;
         }
     }
+}
+
+/// The `ShouldBeUnique` lock a job was dispatched with, from its hidden context: the key since
+/// Laravel 11 and the owner since Laravel 13. `None` for a job that isn't unique.
+fn unique_lock(job: &Job) -> Option<(String, Option<String>)> {
+    let JobKind::Laravel { payload, .. } = &job.kind else {
+        return None;
+    };
+    let hidden = payload.log_context.as_ref()?.get("hidden")?;
+    let read = |name: &str| {
+        let value = php::unserialize(hidden.get(name)?.as_str()?.as_bytes()).ok()?;
+        value.as_str().filter(|s| !s.is_empty()).map(String::from)
+    };
+    Some((
+        read("laravel_unique_job_key")?,
+        read("laravel_unique_job_lock_owner"),
+    ))
 }
 
 async fn deadline(timeout: Option<Duration>) {
