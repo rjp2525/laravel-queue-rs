@@ -19,7 +19,8 @@ use crate::{Encrypter, Result, php};
 /// A queue a [`Worker`] takes jobs from: [`LaravelQueue`](crate::LaravelQueue) or
 /// [`NativeQueue`](crate::NativeQueue).
 pub trait Driver: Send + Sync + 'static {
-    /// Reserves the next job on `queue`.
+    /// Reserves the next job on `queue`, which the worker passes as
+    /// [`WorkerOptions::queue`] has it.
     fn pop(&self, queue: &str) -> impl Future<Output = Result<Option<Reserved>>> + Send;
     /// Removes a reserved job for good.
     fn delete(&self, job: &Reserved) -> impl Future<Output = Result<()>> + Send;
@@ -168,6 +169,8 @@ impl Default for JobOptions {
 /// What a [`Worker`] runs.
 #[derive(Debug, Clone)]
 pub struct WorkerOptions {
+    /// The queue to work, or several separated by commas in priority order like
+    /// `queue:work --queue=high,default,low`.
     pub queue: String,
     /// Jobs run at once. Each one is reserved only once a slot is free.
     pub concurrency: usize,
