@@ -67,6 +67,19 @@ let encrypter = Encrypter::from_app_key(&std::env::var("APP_KEY")?, "aes-256-cbc
 let options = WorkerOptions { encrypter: Some(encrypter), ..WorkerOptions::default() };
 ```
 
+## Laravel Horizon
+
+Wrap the queue in a `HorizonQueue` and the jobs Rust pushes and runs show up on the Horizon dashboard like PHP's. It writes what Horizon's `RedisQueue` and its listeners write: the payload keys Horizon adds, pending, reserved, released, completed and failed jobs, runtime metrics and monitored tags.
+
+```rust
+let queue = LaravelQueue::connect(client.clone(), LaravelConfig::default()).await?;
+let horizon = Arc::new(HorizonQueue::connect(queue, client, HorizonConfig::default()).await?);
+horizon.dispatch("default", Payload { tags: vec!["invoice:42".into()], ..Payload::new(&command)? }, None).await?;
+let worker = Worker::new(horizon, WorkerOptions::default());
+```
+
+Set `HorizonConfig::prefix` if your app's `horizon.prefix` isn't `laravel_horizon:`. Jobs from Rust are plain jobs that are never silenced, and their tags are the ones in the payload. Failed jobs record the error's message where PHP records the exception with its stack trace. Keep `php artisan horizon` running somewhere, since it trims Horizon's lists and takes the metric snapshots.
+
 ## Laravel's Rust and Go frameworks
 
 ```rust
@@ -97,7 +110,7 @@ The decoder takes PHP's checks on untrusted input. Lengths and counts have to fi
 
 ## What it leaves out
 
-Job middleware, batches, Laravel PHP chains (the worker doesn't dispatch the next job of one), unique and overlapping locks, `maxExceptions`, events, a `failed_jobs` table and Redis Cluster. Use `on_failed` to record failures wherever you keep them.
+Job middleware, batches, Laravel PHP chains (the worker doesn't dispatch the next job of one), unique and overlapping locks, `maxExceptions`, events, a `failed_jobs` table and Redis Cluster. Horizon's supervisors, trimming and metric snapshots stay with `php artisan horizon`. Use `on_failed` to record failures wherever you keep them.
 
 ## Tests
 

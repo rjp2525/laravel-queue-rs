@@ -4,6 +4,7 @@
 //!   Lua scripts and payload JSON (Laravel 10 to 13), with commands in PHP's
 //!   [`serialize`](php::serialize) format, encrypted when the job is `ShouldBeEncrypted`.
 //! - [`NativeQueue`] shares a queue with Laravel's Rust and Go frameworks.
+//! - [`HorizonQueue`] wraps a [`LaravelQueue`] so its jobs show up in Laravel Horizon.
 //! - [`Worker`] runs jobs from either one by name, with Laravel's retry rules.
 //!
 //! ```no_run
@@ -29,6 +30,7 @@
 //! ```
 
 mod encrypter;
+mod horizon;
 mod payload;
 pub mod php;
 mod queue;
@@ -38,6 +40,7 @@ mod worker;
 pub use ::redis;
 
 pub use encrypter::Encrypter;
+pub use horizon::{HorizonConfig, HorizonQueue, HorizonTrim};
 pub use payload::{
     CALL_QUEUED_HANDLER, LaravelVersion, NATIVE_VERSION, NativePayload, Payload, PayloadData,
     backoff_seconds,

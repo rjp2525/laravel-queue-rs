@@ -258,9 +258,15 @@ impl LaravelQueue {
 
     /// `migrate`: moves due delayed jobs and expired reservations back onto the queue.
     pub async fn migrate(&self, queue: &str) -> Result<()> {
+        self.migrate_expired(queue).await.map(drop)
+    }
+
+    /// [`migrate`](Self::migrate), returning the payloads it moved.
+    pub(crate) async fn migrate_expired(&self, queue: &str) -> Result<Vec<String>> {
         let key = self.key(queue);
+        let mut moved = Vec::new();
         for from in [format!("{key}:delayed"), format!("{key}:reserved")] {
-            let () = MIGRATE
+            let payloads: Vec<String> = MIGRATE
                 .key(from)
                 .key(&key)
                 .key(format!("{key}:notify"))
@@ -268,8 +274,9 @@ impl LaravelQueue {
                 .arg(self.config.migration_batch_size)
                 .invoke_async(&mut self.conn.clone())
                 .await?;
+            moved.extend(payloads);
         }
-        Ok(())
+        Ok(moved)
     }
 
     async fn reserve(&self, key: &str) -> Result<Option<(String, String)>> {
@@ -294,13 +301,9 @@ impl LaravelQueue {
             .invoke_async(&mut self.conn.clone())
             .await?)
     }
-}
 
-impl Driver for LaravelQueue {
-    /// `pop`: migrates due jobs and reserves the next one. With `block_for` set it waits on the
-    /// notify list when there is none.
-    async fn pop(&self, queue: &str) -> Result<Option<Reserved>> {
-        self.migrate(queue).await?;
+    /// Like [`pop`](Driver::pop), without migrating first.
+    pub(crate) async fn pop_ready(&self, queue: &str) -> Result<Option<Reserved>> {
         let key = self.key(queue);
         let mut popped = self.reserve(&key).await?;
         if popped.is_none()
@@ -329,6 +332,15 @@ impl Driver for LaravelQueue {
             token: reserved,
             native: false,
         }))
+    }
+}
+
+impl Driver for LaravelQueue {
+    /// `pop`: migrates due jobs and reserves the next one. With `block_for` set it waits on the
+    /// notify list when there is none.
+    async fn pop(&self, queue: &str) -> Result<Option<Reserved>> {
+        self.migrate(queue).await?;
+        self.pop_ready(queue).await
     }
 
     /// `deleteReserved`.
