@@ -12,7 +12,8 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::payload::{
-    NATIVE_VERSION, NativePayload, Payload, backoff_seconds, next_in_chain, unix_now,
+    NATIVE_VERSION, NativePayload, Payload, backoff_seconds, next_in_chain, next_in_php_chain,
+    unix_now,
 };
 use crate::{Encrypter, Result, php};
 
@@ -27,15 +28,16 @@ pub trait Driver: Send + Sync + 'static {
     fn release(&self, job: &Reserved, delay: Duration) -> impl Future<Output = Result<()>> + Send;
     /// Extends a reservation while the job runs.
     fn renew(&self, job: &Reserved) -> impl Future<Output = Result<()>> + Send;
-    /// Queues the next job of a native chain.
+    /// Queues the next job of a chain, available after `delay`.
     fn push_chained(
         &self,
         _queue: &str,
         _payload: &str,
+        _delay: Duration,
     ) -> impl Future<Output = Result<()>> + Send {
         async {
             Err(crate::Error::Invalid(
-                "this queue can't hold native jobs".into(),
+                "this queue can't continue chains".into(),
             ))
         }
     }
@@ -179,6 +181,9 @@ pub struct WorkerOptions {
     pub encrypter: Option<Encrypter>,
     /// Rules for jobs whose handler was registered without its own.
     pub defaults: JobOptions,
+    /// The name of the connection this worker's queue is in `config/queue.php`. A Laravel chain
+    /// that continues on another connection fails.
+    pub connection: String,
 }
 
 impl Default for WorkerOptions {
@@ -190,6 +195,7 @@ impl Default for WorkerOptions {
             stop_when_empty: false,
             encrypter: None,
             defaults: JobOptions::default(),
+            connection: "redis".into(),
         }
     }
 }
@@ -338,17 +344,18 @@ impl<D: Driver> Worker<D> {
             () = self.heartbeat(&reserved) => unreachable!("the heartbeat never ends"),
         };
 
+        // Like Laravel, a chain that fails to push retries the job that ran.
+        let result = match result {
+            Ok(()) => self.continue_chain(&job).await.map_err(|e| match e {
+                crate::Error::Invalid(e) => JobError::Fail(
+                    format!("the chain of {} can't continue: {e}", job.name()).into(),
+                ),
+                e => JobError::Failed(e.into()),
+            }),
+            other => other,
+        };
         let outcome = match result {
-            Ok(()) => match self.continue_chain(&job).await {
-                Ok(()) => self.driver.delete(&reserved).await,
-                Err(error @ crate::Error::Invalid(_)) => {
-                    let error = format!("the chain of {} can't continue: {error}", job.name());
-                    return self
-                        .fail(&reserved, job, JobError::Fail(error.into()))
-                        .await;
-                }
-                Err(error) => Err(error),
-            },
+            Ok(()) => self.driver.delete(&reserved).await,
             Err(JobError::Release(delay)) => self.driver.release(&reserved, delay).await,
             Err(error @ JobError::Fail(_)) => return self.fail(&reserved, job, error).await,
             Err(error)
@@ -367,18 +374,26 @@ impl<D: Driver> Worker<D> {
         }
     }
 
-    /// Dispatches the next job of a native job's chain. A chain that can't continue is
+    /// Dispatches the next job of the job's chain. A chain that can't continue is
     /// [`Error::Invalid`](crate::Error::Invalid).
     async fn continue_chain(&self, job: &Job) -> Result<()> {
-        if !matches!(job.kind, JobKind::Native(_)) {
-            return Ok(());
+        let next = match &job.kind {
+            JobKind::Native(_) => next_in_chain(&job.body, &job.queue)
+                .map(|next| next.map(|(queue, payload)| (queue, payload, Duration::ZERO))),
+            JobKind::Laravel { payload, command } => next_in_php_chain(
+                &job.body,
+                payload,
+                command,
+                self.options.encrypter.as_ref(),
+                &self.options.connection,
+            ),
+            JobKind::Unreadable => Ok(None),
         }
-        let next = next_in_chain(&job.body, &job.queue).map_err(|e| match e {
-            crate::Error::Json(e) => crate::Error::Invalid(e.to_string()),
-            e => e,
-        })?;
+        .map_err(|e| crate::Error::Invalid(e.to_string()))?;
         match next {
-            Some((queue, payload)) => self.driver.push_chained(&queue, &payload).await,
+            Some((queue, payload, delay)) => {
+                self.driver.push_chained(&queue, &payload, delay).await
+            }
             None => Ok(()),
         }
     }
