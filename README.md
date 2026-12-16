@@ -105,7 +105,30 @@ worker.on_with("send_email", JobOptions { tries: 3, backoff: "10,60".into(), ..J
 
 Native payloads carry no retry settings, so `JobOptions` holds them like `#[job(tries = 3)]` does. The worker renews the 60 second lease every 15 seconds while a job runs.
 
-The worker continues native chains. Laravel Go and Laravel Rust store chains in different shapes, and it reads both. It copies the rest of the chain as it found it, so the framework that dispatched the chain can still pick it up. A chain that goes on to a batch fails the job, since this crate doesn't run batches.
+The worker continues native chains. Laravel Go and Laravel Rust store chains in different shapes, and it reads both. It copies the rest of the chain as it found it, so the framework that dispatched the chain can still pick it up. A chain's `catch` callbacks run when one of its jobs fails for good.
+
+With a database feature the worker runs native batches too. Both frameworks keep them in the same `job_batches` and `job_batch_jobs` tables, so one `NativeBatches` works for either:
+
+```rust
+laravel_queue::sqlx::any::install_default_drivers();
+let pool = laravel_queue::sqlx::AnyPool::connect(&std::env::var("DATABASE_URL")?).await?;
+let options = WorkerOptions {
+    native_batches: Some(NativeBatches::new(pool, "job_batches", "job_batch_jobs")?),
+    ..WorkerOptions::default()
+};
+let mut worker = Worker::new(queue, options);
+worker.on_callback("import_finished", |call| async move {
+    // call.method is "then", "catch" or "finally"
+    Ok(())
+});
+```
+
+- It records each job of a batch as succeeded, failed or skipped. It skips the job when the batch was cancelled. A failure cancels the batch unless it allows failures, and skips the rest of the job's chain.
+- The job that finishes a batch calls its `then`, `catch` and `finally` callbacks and continues the chain after it.
+- A chain that goes on to a batch stores the batch and dispatches its jobs. The rest of the chain stays in the batch's options where the framework that wrote it looks: `next` for Laravel Go and `continuation` for Laravel Rust.
+- The frameworks store callbacks as data, so you register each one by its name. Like the frameworks, the worker calls it in place and logs its error without retrying.
+
+The frameworks' workers and this one can share a batch. Any of them can run any of its jobs, finish it and continue the chain after it. Without `native_batches` a batch's job fails, and so does a job whose chain goes on to a batch.
 
 ## PHP serialization
 

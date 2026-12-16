@@ -11,10 +11,13 @@ use serde_json::Value as Json;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::payload::{
-    NATIVE_VERSION, NativePayload, Payload, backoff_seconds, next_in_chain, unix_now,
-};
-use crate::{Encrypter, Result, php};
+#[cfg(feature = "database")]
+use crate::NativeBatches;
+use crate::chain::{self, Call, Chain, NativeBatch, Stored};
+#[cfg(feature = "database")]
+use crate::native_batches::{BatchSpec, FAILED, Reached, SKIPPED, SUCCEEDED};
+use crate::payload::{NATIVE_VERSION, NativePayload, Payload, backoff_seconds, unix_now};
+use crate::{Encrypter, Error, Result, php};
 
 /// A queue a [`Worker`] takes jobs from: [`LaravelQueue`](crate::LaravelQueue) or
 /// [`NativeQueue`](crate::NativeQueue).
@@ -183,6 +186,10 @@ pub struct WorkerOptions {
     /// batch's callbacks only run in Laravel.
     #[cfg(feature = "database")]
     pub batches: Option<crate::Batches>,
+    /// Where Laravel Go and Laravel Rust keep batches. Without it a native batch's job and a
+    /// chain that goes on to a batch fail.
+    #[cfg(feature = "database")]
+    pub native_batches: Option<NativeBatches>,
 }
 
 impl Default for WorkerOptions {
@@ -196,6 +203,8 @@ impl Default for WorkerOptions {
             defaults: JobOptions::default(),
             #[cfg(feature = "database")]
             batches: None,
+            #[cfg(feature = "database")]
+            native_batches: None,
         }
     }
 }
@@ -203,6 +212,11 @@ impl Default for WorkerOptions {
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Handler = Arc<dyn Fn(Arc<Job>) -> BoxFuture<Result<(), JobError>> + Send + Sync>;
 type FailedHandler = Arc<dyn Fn(Arc<Job>, JobError) -> BoxFuture<()> + Send + Sync>;
+type Callback = Arc<dyn Fn(Arc<Call>) -> BoxFuture<Result<(), BoxError>> + Send + Sync>;
+type Step<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+/// Why a native batch can't go on without [`WorkerOptions`]`::native_batches`.
+const NO_BATCHES: &str = "the worker keeps no batches";
 
 /// How often a running job's reservation is renewed, as Laravel's Rust framework does.
 const HEARTBEAT: Duration = Duration::from_secs(15);
@@ -213,6 +227,7 @@ pub struct Worker<D> {
     driver: Arc<D>,
     options: WorkerOptions,
     handlers: HashMap<String, (Option<JobOptions>, Handler)>,
+    callbacks: HashMap<String, Callback>,
     failed: Option<FailedHandler>,
 }
 
@@ -223,6 +238,7 @@ impl<D: Driver> Worker<D> {
             driver,
             options,
             handlers: HashMap::new(),
+            callbacks: HashMap::new(),
             failed: None,
         }
     }
@@ -249,6 +265,20 @@ impl<D: Driver> Worker<D> {
     {
         self.on(name, handler);
         self.handlers.get_mut(name).expect("just inserted").0 = Some(options);
+        self
+    }
+
+    /// Runs the native batch and chain callbacks named `name`: the callback's job name in
+    /// Laravel Go or its `#[callback(name = ...)]` in Laravel Rust. The frameworks store
+    /// callbacks as data, not closures, and call them in place, so a failed callback is logged
+    /// and not retried.
+    pub fn on_callback<F, Fut>(&mut self, name: &str, callback: F) -> &mut Self
+    where
+        F: Fn(Arc<Call>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), BoxError>> + Send + 'static,
+    {
+        self.callbacks
+            .insert(name.into(), Arc::new(move |call| Box::pin(callback(call))));
         self
     }
 
@@ -332,6 +362,44 @@ impl<D: Driver> Worker<D> {
                 .await;
         }
 
+        let stored = match &job.kind {
+            JobKind::Native(_) => match Stored::read(&job.body, &job.queue) {
+                Ok(stored) => stored,
+                Err(error) => {
+                    let error = format!("the chain of {} can't continue: {error}", job.name());
+                    return self
+                        .fail(&reserved, job, JobError::Fail(error.into()))
+                        .await;
+                }
+            },
+            _ => Stored::default(),
+        };
+        if !stored.batch.is_empty() {
+            if !self.keeps_batches() {
+                let error = format!(
+                    "{} is in the batch {}: {NO_BATCHES}",
+                    job.name(),
+                    stored.batch
+                );
+                return self
+                    .fail(&reserved, job, JobError::Fail(error.into()))
+                    .await;
+            }
+            #[cfg(feature = "database")]
+            if let Some(batches) = &self.options.native_batches {
+                match batches.cancelled(&stored.batch).await {
+                    Ok(false) => {}
+                    Ok(true) => return self.skip(&reserved, &stored).await,
+                    Err(e) => {
+                        return eprintln!(
+                            "laravel-queue: reading the batch of {} failed: {e}",
+                            job.name()
+                        );
+                    }
+                }
+            }
+        }
+
         let mut task = tokio::spawn(handler(job.clone()));
         let mut timed_out = false;
         let result = tokio::select! {
@@ -351,9 +419,9 @@ impl<D: Driver> Worker<D> {
             failed => failed,
         };
         let outcome = match result {
-            Ok(()) => match self.continue_chain(&job).await {
+            Ok(()) => match self.continue_chain(&job, &stored).await {
                 Ok(()) => self.driver.delete(&reserved).await,
-                Err(error @ crate::Error::Invalid(_)) => {
+                Err(error @ Error::Invalid(_)) => {
                     let error = format!("the chain of {} can't continue: {error}", job.name());
                     return self
                         .fail(&reserved, job, JobError::Fail(error.into()))
@@ -379,20 +447,120 @@ impl<D: Driver> Worker<D> {
         }
     }
 
-    /// Dispatches the next job of a native job's chain. A chain that can't continue is
-    /// [`Error::Invalid`](crate::Error::Invalid).
-    async fn continue_chain(&self, job: &Job) -> Result<()> {
+    /// Records a native job's success in its batch, if it has one, then dispatches the next
+    /// step of its chain. A chain that can't continue is [`Error::Invalid`].
+    async fn continue_chain(&self, job: &Job, stored: &Stored) -> Result<()> {
         if !matches!(job.kind, JobKind::Native(_)) {
             return Ok(());
         }
-        let next = next_in_chain(&job.body, &job.queue).map_err(|e| match e {
-            crate::Error::Json(e) => crate::Error::Invalid(e.to_string()),
-            e => e,
-        })?;
-        match next {
-            Some((queue, payload)) => self.driver.push_chained(&queue, &payload).await,
-            None => Ok(()),
+        #[cfg(feature = "database")]
+        if !stored.batch.is_empty() {
+            let rest = chain::member_ids(&stored.chain)?;
+            self.record(stored, &stored.batch, &stored.id, SUCCEEDED, &rest, None)
+                .await?;
         }
+        self.dispatch_chain(stored, &stored.chain, &stored.batch)
+            .await
+    }
+
+    /// Dispatches the first step of `c`, as a member of `batch` when it isn't empty. A job goes
+    /// on the chain's queue, or the queue of the job that ran when it names none.
+    fn dispatch_chain<'a>(&'a self, stored: &'a Stored, c: &'a Chain, batch: &'a str) -> Step<'a> {
+        Box::pin(async move {
+            let Some((link, rest)) = chain::first(c)? else {
+                return Ok(());
+            };
+            #[cfg(feature = "database")]
+            if let Some(spec) = &link.batch {
+                return self.dispatch_batch(stored, spec, rest, batch).await;
+            }
+            #[cfg(not(feature = "database"))]
+            if link.batch.is_some() {
+                return Err(Error::Invalid(NO_BATCHES.into()));
+            }
+            let queue = match chain::text(&rest, "queue") {
+                "" => stored.queue.clone(),
+                queue => queue.to_owned(),
+            };
+            let payload = stored.payload(&link, rest, batch)?;
+            self.driver.push_chained(&queue, &payload).await
+        })
+    }
+
+    /// Calls the chain's `catch` callbacks of a native job that failed for good and records the
+    /// failure in its batch, with the rest of its chain skipped.
+    async fn fail_chain_and_batch(&self, job: &Job, failure: &str) {
+        let Ok(stored) = Stored::read(&job.body, &job.queue) else {
+            return;
+        };
+        for callback in chain::callbacks(&stored.chain, "catch") {
+            self.call(callback, "catch", None, Some(failure)).await;
+        }
+        #[cfg(feature = "database")]
+        if !stored.batch.is_empty() && self.keeps_batches() {
+            let recorded = match chain::member_ids(&stored.chain) {
+                Ok(rest) => {
+                    self.record(
+                        &stored,
+                        &stored.batch,
+                        &stored.id,
+                        FAILED,
+                        &rest,
+                        Some(failure),
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = recorded {
+                eprintln!(
+                    "laravel-queue: recording the failure of {} in the batch {} failed: {e}",
+                    job.name(),
+                    stored.batch
+                );
+            }
+        }
+    }
+
+    /// Calls the callback `raw`. Laravel Go stores it as `{"job":..,"data":..}` and Laravel Rust
+    /// as `{"callback":..,"data":..}`.
+    async fn call(
+        &self,
+        raw: &Json,
+        method: &'static str,
+        batch: Option<NativeBatch>,
+        error: Option<&str>,
+    ) {
+        let name = ["job", "callback"]
+            .into_iter()
+            .find_map(|key| raw.get(key).and_then(Json::as_str))
+            .unwrap_or("");
+        let call = Arc::new(Call {
+            name: name.into(),
+            method,
+            data: raw.get("data").cloned().unwrap_or_default(),
+            batch,
+            error: error.map(Into::into),
+        });
+        let result = match self.callbacks.get(name) {
+            Some(callback) => tokio::spawn(callback(call))
+                .await
+                .unwrap_or_else(|e| Err(format!("the callback panicked: {e}").into())),
+            None => Err(format!("no callback is registered for {name}").into()),
+        };
+        if let Err(e) = result {
+            eprintln!("laravel-queue: the {method} callback {name} failed: {e}");
+        }
+    }
+
+    #[cfg(feature = "database")]
+    fn keeps_batches(&self) -> bool {
+        self.options.native_batches.is_some()
+    }
+
+    #[cfg(not(feature = "database"))]
+    fn keeps_batches(&self) -> bool {
+        false
     }
 
     /// Records a Laravel job's outcome in its batch, like `CallQueuedHandler` does.
@@ -531,9 +699,150 @@ impl<D: Driver> Worker<D> {
                 job.name()
             );
         }
+        if reserved.native {
+            self.fail_chain_and_batch(&job, &error.to_string()).await;
+        }
         if let Some(failed) = &self.failed {
             failed(job, error).await;
         }
+    }
+}
+
+#[cfg(feature = "database")]
+impl<D: Driver> Worker<D> {
+    fn store(&self) -> Result<&NativeBatches> {
+        self.options
+            .native_batches
+            .as_ref()
+            .ok_or_else(|| Error::Invalid(NO_BATCHES.into()))
+    }
+
+    /// Stores the batch `spec` that a chain goes on to before `rest`, then dispatches each of
+    /// its jobs. `batch` is the batch the chain is a member of.
+    async fn dispatch_batch(
+        &self,
+        stored: &Stored,
+        spec: &Json,
+        rest: Chain,
+        batch: &str,
+    ) -> Result<()> {
+        let store = self.store()?;
+        let spec = BatchSpec::prepare(spec, rest, batch)?;
+        let mut members = Vec::new();
+        for m in &spec.members {
+            members.extend(chain::member_ids(m)?);
+        }
+        // shortcut: a Redis error partway through leaves the rest of the batch undispatched, as
+        // in Laravel Go. Cancel the batch like Laravel Rust if that bites.
+        if !store.create(&spec, &members).await? {
+            return Ok(());
+        }
+        if members.is_empty() {
+            let options =
+                serde_json::from_str(&spec.options).map_err(|e| Error::Invalid(e.to_string()))?;
+            let due = Reached {
+                then: true,
+                finally: true,
+                options,
+                ..Reached::default()
+            };
+            return self.fire(stored, &spec.id, due, None).await;
+        }
+        for m in &spec.members {
+            self.dispatch_chain(stored, m, &spec.id).await?;
+        }
+        Ok(())
+    }
+
+    /// Records a native job of a cancelled batch as skipped, with the rest of its chain, and
+    /// deletes it.
+    async fn skip(&self, reserved: &Reserved, stored: &Stored) {
+        let skipped = match chain::member_ids(&stored.chain) {
+            Ok(rest) => {
+                self.record(stored, &stored.batch, &stored.id, SKIPPED, &rest, None)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = match skipped {
+            Ok(()) => self.driver.delete(reserved).await,
+            Err(e) => Err(e),
+        } {
+            eprintln!("laravel-queue: skipping {} failed: {e}", stored.id);
+        }
+    }
+
+    /// Records how `member` of `batch` ended, then calls the callbacks that makes due and
+    /// continues the chain after the batch once it has finished.
+    fn record<'a>(
+        &'a self,
+        stored: &'a Stored,
+        batch: &'a str,
+        member: &'a str,
+        to: &'static str,
+        rest: &'a [String],
+        failure: Option<&'a str>,
+    ) -> Step<'a> {
+        Box::pin(async move {
+            match self.store()?.record(batch, member, to, rest).await? {
+                Some(due) => self.fire(stored, batch, due, failure).await,
+                None => Ok(()),
+            }
+        })
+    }
+
+    async fn fire(
+        &self,
+        stored: &Stored,
+        id: &str,
+        due: Reached,
+        failure: Option<&str>,
+    ) -> Result<()> {
+        let batch = self.store()?.find(id).await?;
+        let o = &due.options;
+        if due.catch {
+            let cancelled = format!("a batch in a chain of the batch {id} was cancelled");
+            let failure = failure.unwrap_or(&cancelled);
+            for callback in &o.catch {
+                self.call(callback, "catch", batch.clone(), Some(failure))
+                    .await;
+            }
+            if let Some(c) = o.continuation.as_ref().filter(|_| !o.allow_failures) {
+                for callback in chain::callbacks(&c.chain, "catch") {
+                    self.call(callback, "catch", None, Some(failure)).await;
+                }
+            }
+        }
+        if due.then {
+            for callback in &o.then {
+                self.call(callback, "then", batch.clone(), None).await;
+            }
+        }
+        if !due.finally {
+            return Ok(());
+        }
+        for callback in &o.finally {
+            self.call(callback, "finally", batch.clone(), None).await;
+        }
+
+        if let Some(c) = &o.continuation {
+            // Laravel Rust's go_on: the batch ends as a step of the batch its chain is a member
+            // of.
+            let (to, rest) = if due.cancelled {
+                (FAILED, chain::member_ids(&c.chain)?)
+            } else {
+                self.dispatch_chain(stored, &c.chain, &c.member_of).await?;
+                (SUCCEEDED, Vec::new())
+            };
+            if c.member_of.is_empty() {
+                return Ok(());
+            }
+            return self.record(stored, &c.member_of, id, to, &rest, None).await;
+        }
+        if due.cancelled {
+            return Ok(());
+        }
+        self.dispatch_chain(stored, &o.next, "").await
     }
 }
 
