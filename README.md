@@ -67,6 +67,29 @@ let encrypter = Encrypter::from_app_key(&std::env::var("APP_KEY")?, "aes-256-cbc
 let options = WorkerOptions { encrypter: Some(encrypter), ..WorkerOptions::default() };
 ```
 
+## Batches
+
+Turn on a database feature (`mysql`, `postgres` or `sqlite`) and the worker can keep Laravel's `job_batches` table up to date for jobs dispatched with `Bus::batch`, the way Laravel's worker does.
+
+```toml
+laravel-queue = { git = "https://github.com/rjp2525/laravel-queue-rs", features = ["postgres"] }
+```
+
+```rust
+use laravel_queue::Batches;
+
+laravel_queue::sqlx::any::install_default_drivers();
+let pool = laravel_queue::sqlx::AnyPool::connect("postgres://forge:secret@127.0.0.1/forge").await?;
+let options = WorkerOptions {
+    batches: Some(Batches::new(pool, "job_batches")?),
+    ..WorkerOptions::default()
+};
+```
+
+A job that succeeds takes one off `pending_jobs` and drops out of `failed_job_ids` if it failed before. The last one sets `finished_at`. A job that fails for good counts in `failed_jobs` and `failed_job_ids`. The first failure cancels the batch unless it allows failures. Each update locks the batch row in a transaction like Laravel's. If the update fails after the handler succeeded, the run counts as failed and is retried like any other. That's what Laravel does when its own update throws.
+
+The `then`, `catch`, `finally`, `progress` and `failure` callbacks are PHP closures, so they don't run. The worker prints a warning when Laravel would have run one. The worker doesn't skip the jobs of a cancelled batch. Laravel doesn't either. PHP jobs use `SkipIfBatchCancelled` for that, so read `cancelled_at` in the handler if you need it. `Batches::record_successful_job` and `record_failed_job` do the same bookkeeping on their own. sqlx has no SQL Server driver, so SQL Server isn't supported. On MySQL 8 with `caching_sha2_password` turn on sqlx's `mysql-rsa` feature or use TLS.
+
 ## Laravel's Rust and Go frameworks
 
 ```rust
@@ -97,11 +120,11 @@ The decoder takes PHP's checks on untrusted input. Lengths and counts have to fi
 
 ## What it leaves out
 
-Job middleware, batches, Laravel PHP chains (the worker doesn't dispatch the next job of one), unique and overlapping locks, `maxExceptions`, events, a `failed_jobs` table and Redis Cluster. Use `on_failed` to record failures wherever you keep them.
+Job middleware, batch callbacks, Laravel PHP chains (the worker doesn't dispatch the next job of one), unique and overlapping locks, `maxExceptions`, events, a `failed_jobs` table and Redis Cluster. Use `on_failed` to record failures wherever you keep them.
 
 ## Tests
 
-`cargo test` runs everything. The PHP differential test needs `php` on the path and the Redis tests need Redis on `127.0.0.1:6391` (database 3). Both skip themselves when those aren't there. `tests/laravel_interop.rs` runs Laravel's own `RedisQueue` against this crate when `LARAVEL_VENDOR` points at a Composer `vendor/autoload.php` with illuminate/queue, illuminate/redis and predis/predis.
+`cargo test` runs everything. The PHP differential test needs `php` on the path and the Redis tests need Redis on `127.0.0.1:6391` (database 3). Both skip themselves when those aren't there. `cargo test --all-features` adds the database tests. They use a SQLite file and also MySQL and Postgres when `MYSQL_URL` and `POSTGRES_URL` point at one. `tests/laravel_interop.rs` runs Laravel's own `RedisQueue` against this crate when `LARAVEL_VENDOR` points at a Composer `vendor/autoload.php` with illuminate/queue, illuminate/redis and predis/predis.
 
 ## License
 

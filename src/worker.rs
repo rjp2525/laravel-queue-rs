@@ -179,6 +179,10 @@ pub struct WorkerOptions {
     pub encrypter: Option<Encrypter>,
     /// Rules for jobs whose handler was registered without its own.
     pub defaults: JobOptions,
+    /// Where the jobs of a `Bus::batch` are recorded as they succeed or fail for good. The
+    /// batch's callbacks only run in Laravel.
+    #[cfg(feature = "database")]
+    pub batches: Option<crate::Batches>,
 }
 
 impl Default for WorkerOptions {
@@ -190,6 +194,8 @@ impl Default for WorkerOptions {
             stop_when_empty: false,
             encrypter: None,
             defaults: JobOptions::default(),
+            #[cfg(feature = "database")]
+            batches: None,
         }
     }
 }
@@ -338,6 +344,12 @@ impl<D: Driver> Worker<D> {
             () = self.heartbeat(&reserved) => unreachable!("the heartbeat never ends"),
         };
 
+        // Like Laravel, a batch that can't be updated fails this run.
+        #[cfg(feature = "database")]
+        let result = match result {
+            Ok(()) => self.record_batch(&job, false).await.map_err(JobError::from),
+            failed => failed,
+        };
         let outcome = match result {
             Ok(()) => match self.continue_chain(&job).await {
                 Ok(()) => self.driver.delete(&reserved).await,
@@ -381,6 +393,33 @@ impl<D: Driver> Worker<D> {
             Some((queue, payload)) => self.driver.push_chained(&queue, &payload).await,
             None => Ok(()),
         }
+    }
+
+    /// Records a Laravel job's outcome in its batch, like `CallQueuedHandler` does.
+    #[cfg(feature = "database")]
+    async fn record_batch(&self, job: &Job, failed: bool) -> Result<()> {
+        let (Some(batches), JobKind::Laravel { payload, command }) =
+            (&self.options.batches, &job.kind)
+        else {
+            return Ok(());
+        };
+        let Some(id) = command.get("batchId").and_then(php::Value::as_str) else {
+            return Ok(());
+        };
+        let batch = if failed {
+            batches.record_failed_job(id, &payload.uuid).await?
+        } else {
+            batches.record_successful_job(id, &payload.uuid).await?
+        };
+        let missed = batch
+            .map(|b| b.missed_callbacks(failed).join(", "))
+            .unwrap_or_default();
+        if !missed.is_empty() {
+            eprintln!(
+                "laravel-queue: the {missed} callbacks of batch {id} are PHP closures and didn't run"
+            );
+        }
+        Ok(())
     }
 
     async fn heartbeat(&self, reserved: &Reserved) {
@@ -477,11 +516,18 @@ impl<D: Driver> Worker<D> {
         limits
     }
 
-    /// Removes the job for good and tells the failure callback.
+    /// Removes the job for good, records it in its batch and tells the failure callback.
     async fn fail(&self, reserved: &Reserved, job: Arc<Job>, error: JobError) {
         if let Err(e) = self.driver.delete(reserved).await {
             eprintln!(
                 "laravel-queue: deleting failed job {} failed: {e}",
+                job.name()
+            );
+        }
+        #[cfg(feature = "database")]
+        if let Err(e) = self.record_batch(&job, true).await {
+            eprintln!(
+                "laravel-queue: recording failed job {} in its batch failed: {e}",
                 job.name()
             );
         }

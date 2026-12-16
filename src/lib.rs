@@ -28,6 +28,10 @@
 //! # }
 //! ```
 
+#[cfg(feature = "database")]
+mod batch;
+#[cfg(feature = "database")]
+mod database;
 mod encrypter;
 mod payload;
 pub mod php;
@@ -36,7 +40,12 @@ mod worker;
 
 /// The redis crate this one is built on, for its `Client`.
 pub use ::redis;
+/// The sqlx crate the database features are built on, for its `AnyPool`.
+#[cfg(feature = "database")]
+pub use ::sqlx;
 
+#[cfg(feature = "database")]
+pub use batch::{Batch, Batches};
 pub use encrypter::Encrypter;
 pub use payload::{
     CALL_QUEUED_HANDLER, LaravelVersion, NATIVE_VERSION, NativePayload, Payload, PayloadData,
@@ -56,6 +65,9 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Redis(#[from] redis::RedisError),
+    #[cfg(feature = "database")]
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
     /// A bad key or cipher, a payload that fails its MAC or a command that can't be read.
     #[error("{0}")]
     Invalid(String),
