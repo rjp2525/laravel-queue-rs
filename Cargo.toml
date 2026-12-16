@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.99"
 description = "Produce and consume Laravel queue jobs on Redis from Rust, in Laravel's PHP format or the native Laravel Rust and Go format"
 license = "MIT"
+repository = "https://github.com/rjp2525/laravel-queue-rs"
 readme = "README.md"
 keywords = ["laravel", "queue", "redis", "php", "serialize"]
 categories = ["encoding", "asynchronous"]
