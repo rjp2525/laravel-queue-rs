@@ -116,6 +116,8 @@ let cache = Cache::redis(
 let options = WorkerOptions { cache: Some(cache), ..WorkerOptions::default() };
 ```
 
+With the cache the worker enforces `maxExceptions` too. It counts each exception under `job-exceptions:{uuid}` for a day, shared with PHP workers, and fails the job once the count reaches the limit even with tries left. `JobError::Release` isn't an exception.
+
 `CACHE_STORE=database`, Laravel's default since 11, needs the `database` feature and one of `mysql`, `postgres` or `sqlite`. Install the sqlx drivers as above, then call `Cache::database(pool, "laravel-cache-")` on the `AnyPool`. `queue:pause` names a connection, so set `WorkerOptions::connection` if yours isn't called `redis`.
 
 ## Laravel's Rust and Go frameworks
@@ -162,7 +164,7 @@ The decoder takes PHP's checks on untrusted input. Lengths and counts have to fi
 
 ## What it leaves out
 
-Job middleware, batches, Laravel PHP chains (the worker doesn't dispatch the next job of one), unique and overlapping locks, `maxExceptions`, events, cache stores other than `redis` and `database`, SQL Server and Redis Cluster. Horizon's supervisors, trimming and metric snapshots stay with `php artisan horizon`. Without a database feature use `on_failed` to record failures wherever you keep them.
+Job middleware, batches, Laravel PHP chains (the worker doesn't dispatch the next job of one), unique and overlapping locks, `maxExceptions` without a cache, Laravel 13's `countCrashesAsExceptions`, events, cache stores other than `redis` and `database`, SQL Server and Redis Cluster. Horizon's supervisors, trimming and metric snapshots stay with `php artisan horizon`. Without a database feature use `on_failed` to record failures wherever you keep them.
 
 ## Tests
 

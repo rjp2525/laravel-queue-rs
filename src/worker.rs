@@ -407,12 +407,15 @@ impl<D: Driver> Worker<D> {
             },
             Err(JobError::Release(delay)) => self.driver.release(&reserved, delay).await,
             Err(error @ JobError::Fail(_)) => return self.fail(&reserved, job, error).await,
-            Err(error)
-                if (timed_out && limits.fail_on_timeout) || limits.will_exceed(job.attempts) =>
-            {
-                return self.fail(&reserved, job, error).await;
-            }
-            Err(_) => {
+            Err(error) => {
+                // Both count, as in Worker::handleJobException.
+                let exhausted = limits.will_exceed(job.attempts);
+                if self.will_exceed_max_exceptions(&job).await
+                    || exhausted
+                    || (timed_out && limits.fail_on_timeout)
+                {
+                    return self.fail(&reserved, job, error).await;
+                }
                 self.driver
                     .release(&reserved, Duration::from_secs(limits.backoff))
                     .await
@@ -420,6 +423,44 @@ impl<D: Driver> Worker<D> {
         };
         if let Err(e) = outcome {
             eprintln!("laravel-queue: finishing {} failed: {e}", job.name());
+        }
+    }
+
+    /// `markJobAsFailedIfWillExceedMaxExceptions`: counts the exception under
+    /// `job-exceptions:{uuid}` for a day and tells whether the job reached its `maxExceptions`.
+    async fn will_exceed_max_exceptions(&self, job: &Job) -> bool {
+        let (Some(cache), JobKind::Laravel { payload, .. }) = (&self.options.cache, &job.kind)
+        else {
+            return false;
+        };
+        let Some(max_exceptions) = payload.max_exceptions.filter(|_| !payload.uuid.is_empty())
+        else {
+            return false;
+        };
+        let key = format!("job-exceptions:{}", payload.uuid);
+        let count = async {
+            let current = cache.get(&key).await?;
+            if current.and_then(|v| v.as_int()).unwrap_or(0) == 0 {
+                let day = Duration::from_secs(24 * 60 * 60);
+                cache.put(&key, &php::Value::Int(0), day).await?;
+            }
+            cache.increment(&key).await
+        };
+        match count.await {
+            Ok(count) if count >= i64::from(max_exceptions) => {
+                if let Err(e) = cache.forget(&key).await {
+                    eprintln!("laravel-queue: clearing {key} failed: {e}");
+                }
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                eprintln!(
+                    "laravel-queue: counting the exceptions of {} failed: {e}",
+                    job.name()
+                );
+                false
+            }
         }
     }
 
