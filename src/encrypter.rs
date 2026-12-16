@@ -98,6 +98,14 @@ impl Encrypter {
         Ok(self)
     }
 
+    /// Whether `hash` signs `serialized` the way `laravel/serializable-closure` does with the
+    /// current key: `base64_encode(hash_hmac('sha256', $serialized, $key, true))`.
+    pub(crate) fn signs(&self, serialized: &[u8], hash: &[u8]) -> bool {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("HMAC takes any key length");
+        mac.update(serialized);
+        constant_time_eq(BASE64.encode(mac.finalize().into_bytes()).as_bytes(), hash)
+    }
+
     /// `Crypt::encrypt($value)`: serializes the value, then encrypts it.
     pub fn encrypt(&self, value: &php::Value) -> String {
         self.encrypt_string(&php::serialize(value))
