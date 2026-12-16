@@ -60,6 +60,8 @@ worker.run(async { tokio::signal::ctrl_c().await.ok(); }).await;
 
 The worker follows Laravel's rules. `Ok(())` deletes the job. Any other error releases it with its backoff until it runs out of tries or passes `retryUntil`. `JobError::Release(delay)` and `JobError::Fail(error)` do what `$this->release()` and `$this->fail()` do. The payload's `timeout` aborts the handler and `failOnTimeout` fails it on the spot. A job with no handler or a payload it can't read is failed rather than dropped, so nothing disappears quietly. On shutdown it stops taking jobs and lets the running ones finish.
 
+One worker can take several queues in priority order, like `queue:work --queue=high,default,low`. Set `queue: "high,default,low".into()` in `WorkerOptions`. It only takes a job from `default` when `high` is empty. With `block_for` set only the first queue waits, as in Laravel, and it skips that wait right after a lower queue had a job. A `NativeQueue` waits on all of them at once like Laravel's Rust framework does.
+
 For encrypted jobs, pass the app's key:
 
 ```rust

@@ -1,6 +1,7 @@
 //! The two Redis queue layouts: Laravel's own ([`LaravelQueue`]) and the one Laravel's Rust and
 //! Go frameworks share ([`NativeQueue`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -138,6 +139,7 @@ pub struct LaravelQueue {
     config: LaravelConfig,
     /// The detected version and when detection last ran.
     detected: Mutex<(Option<LaravelVersion>, Option<Instant>)>,
+    secondary_queue_had_job: AtomicBool,
 }
 
 /// How often an undetected version is looked for again.
@@ -165,6 +167,7 @@ impl LaravelQueue {
             prefix,
             config,
             detected: Mutex::new((None, None)),
+            secondary_queue_had_job: AtomicBool::new(false),
         })
     }
 
@@ -284,31 +287,18 @@ impl LaravelQueue {
         Ok(job.zip(reserved))
     }
 
-    /// `size`: ready, delayed and reserved jobs, the number `Queue::size()` and Horizon show.
-    pub async fn size(&self, queue: &str) -> Result<u64> {
-        let key = self.key(queue);
-        Ok(SIZE
-            .key(&key)
-            .key(format!("{key}:delayed"))
-            .key(format!("{key}:reserved"))
-            .invoke_async(&mut self.conn.clone())
-            .await?)
-    }
-}
-
-impl Driver for LaravelQueue {
-    /// `pop`: migrates due jobs and reserves the next one. With `block_for` set it waits on the
-    /// notify list when there is none.
-    async fn pop(&self, queue: &str) -> Result<Option<Reserved>> {
+    async fn pop_one(&self, queue: &str, block: bool) -> Result<Option<Reserved>> {
         self.migrate(queue).await?;
         let key = self.key(queue);
         let mut popped = self.reserve(&key).await?;
         if popped.is_none()
+            && block
             && let Some(block_for) = self.config.block_for
             && self
                 .blocking
-                .blpop(&format!("{key}:notify"), block_for)
+                .blpop(&[format!("{key}:notify")], block_for)
                 .await?
+                .is_some()
         {
             popped = self.reserve(&key).await?;
         }
@@ -329,6 +319,39 @@ impl Driver for LaravelQueue {
             token: reserved,
             native: false,
         }))
+    }
+
+    /// `size`: ready, delayed and reserved jobs, the number `Queue::size()` and Horizon show.
+    pub async fn size(&self, queue: &str) -> Result<u64> {
+        let key = self.key(queue);
+        Ok(SIZE
+            .key(&key)
+            .key(format!("{key}:delayed"))
+            .key(format!("{key}:reserved"))
+            .invoke_async(&mut self.conn.clone())
+            .await?)
+    }
+}
+
+impl Driver for LaravelQueue {
+    /// `pop`: migrates due jobs and reserves the next one. `queue` may list several queues
+    /// separated by commas, taken in that order like `queue:work --queue=high,low`. With
+    /// `block_for` set the first queue waits on its notify list when it has no job, as in
+    /// Laravel, except right after a later queue had one.
+    async fn pop(&self, queue: &str) -> Result<Option<Reserved>> {
+        for (i, queue) in queue.split(',').enumerate() {
+            let block = i == 0 && !self.secondary_queue_had_job.load(Ordering::Relaxed);
+            if i == 0 {
+                self.secondary_queue_had_job.store(false, Ordering::Relaxed);
+            }
+            if let Some(job) = self.pop_one(queue, block).await? {
+                if i > 0 {
+                    self.secondary_queue_had_job.store(true, Ordering::Relaxed);
+                }
+                return Ok(Some(job));
+            }
+        }
+        Ok(None)
     }
 
     /// `deleteReserved`.
@@ -552,6 +575,23 @@ impl NativeQueue {
             .await?)
     }
 
+    /// The first job of `queues`. `woken` is the notify list a wait already took a token from.
+    async fn take(&self, queues: &[&str], woken: Option<&str>) -> Result<Option<Reserved>> {
+        for queue in queues {
+            let woken = woken == Some(native_keys(queue)[5].as_str());
+            if let Some((id, attempts, body)) = self.reserve(queue, woken).await? {
+                return Ok(Some(Reserved {
+                    queue: (*queue).into(),
+                    body,
+                    attempts,
+                    token: id,
+                    native: true,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     async fn owned(&self, script: &Script, job: &Reserved, extra: Option<u64>) -> Result<()> {
         let _held: bool = script
             .key(&native_keys(&job.queue))
@@ -573,24 +613,28 @@ impl NativeQueue {
 }
 
 impl Driver for NativeQueue {
+    /// Reserves the next job. `queue` may list several queues separated by commas, taken in that
+    /// order. With `block_for` set it waits on all of them when they are empty, as Laravel's Rust
+    /// framework does.
     async fn pop(&self, queue: &str) -> Result<Option<Reserved>> {
-        let mut reserved = self.reserve(queue, false).await?;
+        let queues: Vec<&str> = queue.split(',').collect();
+        let mut reserved = self.take(&queues, None).await?;
         if reserved.is_none()
             && let Some(block_for) = self.block_for
-            && self
-                .blocking
-                .blpop(&native_keys(queue)[5], block_for)
-                .await?
         {
-            reserved = self.reserve(queue, true).await?;
+            let notify: Vec<String> = queues.iter().map(|q| native_keys(q)[5].clone()).collect();
+            if let Some(woken) = self.blocking.blpop(&notify, block_for).await? {
+                reserved = self.take(&queues, Some(&woken)).await?;
+                // A higher queue won, so the token belongs back to the queue that woke us.
+                if reserved
+                    .as_ref()
+                    .is_some_and(|r| native_keys(&r.queue)[5] != woken)
+                {
+                    let () = self.conn.clone().rpush(&woken, 1).await?;
+                }
+            }
         }
-        Ok(reserved.map(|(id, attempts, body)| Reserved {
-            queue: queue.into(),
-            body,
-            attempts,
-            token: id,
-            native: true,
-        }))
+        Ok(reserved)
     }
 
     async fn delete(&self, job: &Reserved) -> Result<()> {
@@ -630,8 +674,8 @@ impl Blocking {
         }
     }
 
-    /// Whether a notification arrived within `timeout`.
-    async fn blpop(&self, key: &str, timeout: Duration) -> Result<bool> {
+    /// The list a notification arrived on within `timeout`, if any.
+    async fn blpop(&self, keys: &[String], timeout: Duration) -> Result<Option<String>> {
         let mut slot = self.conn.lock().await;
         // Taken out while waiting: a wait that is dropped closes its connection rather than
         // leaving it blocked under the next caller.
@@ -645,8 +689,8 @@ impl Blocking {
                     .await?
             }
         };
-        let popped: Option<[String; 2]> = conn.blpop(key, timeout.as_secs_f64()).await?;
+        let popped: Option<[String; 2]> = conn.blpop(keys, timeout.as_secs_f64()).await?;
         *slot = Some(conn);
-        Ok(popped.is_some())
+        Ok(popped.map(|[key, _]| key))
     }
 }
