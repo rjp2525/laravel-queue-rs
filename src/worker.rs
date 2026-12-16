@@ -25,6 +25,10 @@ pub trait Driver: Send + Sync + 'static {
     fn delete(&self, job: &Reserved) -> impl Future<Output = Result<()>> + Send;
     /// Puts a reserved job back, available after `delay`.
     fn release(&self, job: &Reserved, delay: Duration) -> impl Future<Output = Result<()>> + Send;
+    /// Removes a job that failed for good, for the reason in `error`.
+    fn fail(&self, job: &Reserved, _error: &JobError) -> impl Future<Output = Result<()>> + Send {
+        self.delete(job)
+    }
     /// Extends a reservation while the job runs.
     fn renew(&self, job: &Reserved) -> impl Future<Output = Result<()>> + Send;
     /// Queues the next job of a native chain.
@@ -479,7 +483,7 @@ impl<D: Driver> Worker<D> {
 
     /// Removes the job for good and tells the failure callback.
     async fn fail(&self, reserved: &Reserved, job: Arc<Job>, error: JobError) {
-        if let Err(e) = self.driver.delete(reserved).await {
+        if let Err(e) = self.driver.fail(reserved, &error).await {
             eprintln!(
                 "laravel-queue: deleting failed job {} failed: {e}",
                 job.name()

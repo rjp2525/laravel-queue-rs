@@ -183,7 +183,7 @@ fn backoff<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> 
     })
 }
 
-fn tags<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+pub(crate) fn tags<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     Ok(match Json::deserialize(d)? {
         Json::Array(items) => items
             .into_iter()
@@ -553,6 +553,14 @@ mod tests {
         assert_eq!(read(r#"{"backoff":10}"#).backoff.as_deref(), Some("10"));
         assert_eq!(read(r#"{"backoff":null,"tags":{}}"#).backoff, None);
         assert_eq!(read(r#"{"tags":["a"],"displayName":null}"#).tags, ["a"]);
+    }
+
+    #[test]
+    fn reads_horizon_keys() {
+        // Horizon writes pushedAt as a string, plain Laravel doesn't write it at all.
+        let json = r#"{"uuid":"u","id":"u","type":"job","tags":[],"silenced":false,"pushedAt":"1765812345.1234","attempts":1}"#;
+        let payload = serde_json::from_str::<Payload>(json).unwrap();
+        assert_eq!((payload.id.as_str(), payload.attempts), ("u", 1));
     }
 
     #[test]
