@@ -358,6 +358,14 @@ impl Driver for LaravelQueue {
     async fn renew(&self, _job: &Reserved) -> Result<()> {
         Ok(())
     }
+
+    async fn push_chained(&self, queue: &str, payload: &str, delay: Duration) -> Result<()> {
+        if delay.is_zero() {
+            self.push(queue, payload).await
+        } else {
+            self.later(queue, payload, delay).await
+        }
+    }
 }
 
 // The scripts of Laravel's Rust framework (laravel-rust-queue 0.3), which Laravel's Go
@@ -611,8 +619,8 @@ impl Driver for NativeQueue {
             .await
     }
 
-    async fn push_chained(&self, queue: &str, payload: &str) -> Result<()> {
-        self.push(queue, payload, Duration::ZERO).await
+    async fn push_chained(&self, queue: &str, payload: &str, delay: Duration) -> Result<()> {
+        self.push(queue, payload, delay).await
     }
 }
 

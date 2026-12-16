@@ -447,6 +447,181 @@ pub(crate) fn next_in_chain(body: &str, queue: &str) -> Result<Option<(String, S
     Ok(Some((next_queue, serde_json::to_string(&next)?)))
 }
 
+/// `Queueable`'s properties in declaration order, the order `serialize()` writes them in.
+const QUEUEABLE: [&str; 13] = [
+    "connection",
+    "queue",
+    "messageGroup",
+    "deduplicator",
+    "debounceOwner",
+    "uniqueLockOwner",
+    "delay",
+    "afterCommit",
+    "middleware",
+    "chained",
+    "chainConnection",
+    "chainQueue",
+    "chainCatchCallbacks",
+];
+
+/// The queue, payload and delay of the next job in a Laravel job's chain, if there is one, like
+/// `Queueable::dispatchNextJobInChain`. The payload is in the format of the Laravel version that
+/// wrote `body`. A chain that can't continue here is [`Error::Invalid`].
+pub(crate) fn next_in_php_chain(
+    body: &str,
+    payload: &Payload,
+    command: &php::Value,
+    encrypter: Option<&Encrypter>,
+    connection: &str,
+) -> Result<Option<(String, String, std::time::Duration)>> {
+    use php::Value;
+    let Some(Value::Array(chained)) = command.get("chained") else {
+        return Ok(None);
+    };
+    let Some(((_, first), rest)) = chained.split_first() else {
+        return Ok(None);
+    };
+    let invalid = |m: &str| Error::Invalid(m.into());
+    let mut next = match first {
+        Value::String(s) => php::unserialize(s).ok(),
+        _ => None,
+    }
+    .filter(|v| matches!(v, Value::Object { .. }))
+    .ok_or_else(|| invalid("the next job is not a serialized command"))?;
+
+    let carried = |name| command.get(name).cloned().unwrap_or(Value::Null);
+    // Copying values between two serialize() slot tables would leave r: and R: pointing elsewhere.
+    if has_refs(&next) || has_refs(&carried("chainCatchCallbacks")) {
+        return Err(invalid("chained jobs with PHP references aren't supported"));
+    }
+    let or_chain = |own: Option<&Value>, chain| match own {
+        Some(v) if truthy(v) => v.clone(),
+        _ => carried(chain),
+    };
+    let next_connection = or_chain(next.get("connection"), "chainConnection");
+    let next_queue = or_chain(next.get("queue"), "chainQueue");
+    for (name, value) in [
+        ("chained", Value::list(rest.iter().map(|(_, v)| v.clone()))),
+        ("connection", next_connection.clone()),
+        ("queue", next_queue.clone()),
+        ("chainConnection", carried("chainConnection")),
+        ("chainQueue", carried("chainQueue")),
+        ("chainCatchCallbacks", carried("chainCatchCallbacks")),
+    ] {
+        set_queueable(&mut next, name, value);
+    }
+    if let Some(other) = next_connection
+        .as_str()
+        .filter(|c| !c.is_empty() && *c != connection)
+    {
+        return Err(Error::Invalid(format!(
+            "it continues on connection {other} and this worker pushes to {connection}"
+        )));
+    }
+
+    let encrypted = !payload.data.command.starts_with("O:")
+        || next.get("shouldBeEncrypted") == Some(&Value::Bool(true));
+    let mut out = match encrypter.filter(|_| encrypted) {
+        Some(encrypter) => Payload::encrypted(&next, encrypter)?,
+        None => Payload::new(&next)?,
+    };
+    let int = |name| next.get(name).and_then(Value::as_int);
+    let flag = |name| next.get(name) == Some(&Value::Bool(true));
+    out.max_tries = int("tries").and_then(|n| n.try_into().ok());
+    out.max_exceptions = int("maxExceptions").and_then(|n| n.try_into().ok());
+    out.timeout = int("timeout").and_then(|n| n.try_into().ok());
+    out.retry_until = int("retryUntil");
+    out.backoff = next.get("backoff").and_then(php_backoff);
+    out.fail_on_timeout = flag("failOnTimeout");
+    out.count_crashes_as_exceptions = flag("countCrashesAsExceptions");
+    out.delete_when_missing_models = flag("deleteWhenMissingModels");
+    out.data.batch_id = next
+        .get("batchId")
+        .and_then(Value::as_str)
+        .map(String::from);
+    out.log_context = payload.log_context.clone();
+    out.delay = match next.get("delay") {
+        None | Some(Value::Null) => None,
+        Some(Value::Int(n)) => Some((*n).max(0) as u64),
+        Some(_) => return Err(invalid("a delay other than seconds isn't supported")),
+    };
+
+    let version = LaravelVersion::detect(body).unwrap_or(LaravelVersion::LATEST);
+    let queue = next_queue
+        .as_str()
+        .filter(|q| !q.is_empty())
+        .unwrap_or("default");
+    let delay = std::time::Duration::from_secs(out.delay.unwrap_or(0));
+    Ok(Some((queue.into(), out.to_json(version)?, delay)))
+}
+
+/// Sets a `Queueable` property where PHP would serialize it. Like `SerializesModels`, a property
+/// left at its default is not written.
+fn set_queueable(object: &mut php::Value, name: &str, value: php::Value) {
+    let php::Value::Object { properties, .. } = object else {
+        return;
+    };
+    let at = properties
+        .iter()
+        .position(|(k, _)| k.visibility().1 == name.as_bytes());
+    let default = matches!(&value, php::Value::Null)
+        || (name == "chained" && value == php::Value::Array(Vec::new()));
+    match (at, default) {
+        (Some(i), true) => {
+            properties.remove(i);
+        }
+        (Some(i), false) => properties[i].1 = value,
+        (None, true) => {}
+        (None, false) => {
+            let later = &QUEUEABLE[QUEUEABLE.iter().position(|n| *n == name).unwrap_or(0) + 1..];
+            let i = properties
+                .iter()
+                .position(|(k, _)| later.iter().any(|n| k.visibility().1 == n.as_bytes()))
+                .unwrap_or(properties.len());
+            properties.insert(i, (name.into(), value));
+        }
+    }
+}
+
+/// PHP's truthiness for the values `?:` sees here.
+fn truthy(v: &php::Value) -> bool {
+    !matches!(
+        v,
+        php::Value::Null | php::Value::Bool(false) | php::Value::Int(0)
+    ) && !matches!(v, php::Value::String(s) if s.is_empty() || s == b"0")
+}
+
+fn has_refs(v: &php::Value) -> bool {
+    match v {
+        php::Value::Ref(_) | php::Value::ObjectRef(_) => true,
+        php::Value::Array(items)
+        | php::Value::Object {
+            properties: items, ..
+        } => items.iter().any(|(_, v)| has_refs(v)),
+        _ => false,
+    }
+}
+
+/// A `backoff` property as `getJobBackoff` writes it: `Collection::wrap($backoff)->implode(',')`.
+fn php_backoff(v: &php::Value) -> Option<String> {
+    let part = |v: &php::Value| match v {
+        php::Value::Int(n) => Some(n.to_string()),
+        php::Value::Float(f) => Some(f.to_string()),
+        _ => v.as_str().map(String::from),
+    };
+    match v {
+        php::Value::Null => None,
+        php::Value::Array(items) => Some(
+            items
+                .iter()
+                .filter_map(|(_, v)| part(v))
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+        v => part(v),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,6 +689,83 @@ mod tests {
             next_in_chain(r#"{"chain":{"jobs":[{"job":{"data":null}}]}}"#, "q"),
             Err(Error::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn next_in_php_chain_matches_laravel() {
+        let fixture: Map<String, Json> =
+            serde_json::from_str(include_str!("../tests/fixtures/laravel13_chain.json")).unwrap();
+        let step = |name: &str| {
+            let body = fixture[name].as_str().unwrap();
+            let payload: Payload = serde_json::from_str(body).unwrap();
+            let command = payload.command(None).unwrap();
+            next_in_php_chain(body, &payload, &command, None, "redis").unwrap()
+        };
+        for (from, to, delay) in [("first", "second", 0), ("second", "third", 1)] {
+            let (queue, json, wait) = step(from).unwrap();
+            assert_eq!((queue.as_str(), wait.as_secs()), ("x", delay));
+            let got: Json = serde_json::from_str(&json).unwrap();
+            let want: Json = serde_json::from_str(fixture[to].as_str().unwrap()).unwrap();
+            for key in ["displayName", "maxTries", "backoff", "delay", "timeout"] {
+                assert_eq!(got[key], want[key], "{from} -> {to}: {key}");
+            }
+            // PHP signs the catch closure again when it serializes it, so only that part differs.
+            let command = |v: &Json| {
+                let c = v["data"]["command"].as_str().unwrap().to_owned();
+                c[..c.find("O:46:").unwrap()].to_owned()
+            };
+            assert_eq!(command(&got), command(&want));
+        }
+        assert!(step("third").is_none());
+    }
+
+    #[test]
+    fn next_in_php_chain_refuses_what_it_cant_continue() {
+        let chain = |next: &str, connection: &str| {
+            let command = php::Value::object(
+                "App\\Jobs\\A",
+                [
+                    ("chained", php::Value::list([next.into()])),
+                    ("chainConnection", connection.into()),
+                ],
+            );
+            let payload = Payload::new(&command).unwrap();
+            let body = payload.to_json(LaravelVersion::V13).unwrap();
+            next_in_php_chain(&body, &payload, &command, None, "redis")
+        };
+        let b = r#"O:10:"App\Jobs\B":0:{}"#;
+        assert!(chain(b, "redis").unwrap().is_some());
+        assert!(matches!(chain("nope", "redis"), Err(Error::Invalid(_))));
+        assert!(matches!(chain(b, "sqs"), Err(Error::Invalid(m)) if m.contains("sqs")));
+        let c = r#"O:10:"App\Jobs\C":1:{s:10:"connection";s:3:"sqs";}"#;
+        assert!(chain(c, "redis").is_err());
+        let d = r#"O:10:"App\Jobs\D":1:{s:5:"delay";O:8:"DateTime":0:{}}"#;
+        assert!(chain(d, "redis").is_err());
+    }
+
+    #[test]
+    fn next_in_php_chain_stays_encrypted() {
+        let e = Encrypter::new(&[3; 32], "aes-256-cbc").unwrap();
+        let command = php::Value::object(
+            "App\\Jobs\\A",
+            [(
+                "chained",
+                php::Value::list([r#"O:10:"App\Jobs\B":0:{}"#.into()]),
+            )],
+        );
+        let payload = Payload::encrypted(&command, &e).unwrap();
+        let body = payload.to_json(LaravelVersion::V10).unwrap();
+        let (queue, json, _) = next_in_php_chain(&body, &payload, &command, Some(&e), "redis")
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue, "default");
+        let next: Payload = serde_json::from_str(&json).unwrap();
+        assert_eq!(LaravelVersion::detect(&json), Some(LaravelVersion::V10));
+        assert!(!next.data.command.starts_with("O:"));
+        assert_eq!(
+            next.command(Some(&e)).unwrap().class(),
+            Some("App\\Jobs\\B")
+        );
     }
 
     #[test]

@@ -60,6 +60,10 @@ worker.run(async { tokio::signal::ctrl_c().await.ok(); }).await;
 
 The worker follows Laravel's rules. `Ok(())` deletes the job. Any other error releases it with its backoff until it runs out of tries or passes `retryUntil`. `JobError::Release(delay)` and `JobError::Fail(error)` do what `$this->release()` and `$this->fail()` do. The payload's `timeout` aborts the handler and `failOnTimeout` fails it on the spot. A job with no handler or a payload it can't read is failed rather than dropped, so nothing disappears quietly. On shutdown it stops taking jobs and lets the running ones finish.
 
+The worker continues chains the way Laravel's `dispatchNextJobInChain` does. Once a job succeeds it pushes the next one with the rest of the chain, its `chainQueue` and its catch callbacks. The next job goes on its own queue or on `chainQueue`, in the payload format of the Laravel version that wrote the chain. A `delay` on it delays it. Catch callbacks are PHP closures, so they only run when a later job fails in a Laravel worker. A next job on another connection than `WorkerOptions::connection` (`redis` by default) fails the job for good. So does one this crate can't build.
+
+Rust can't see the PHP class, so a chained job's `tries`, `backoff` and `timeout` come from what was serialized. Laravel leaves out properties still at their default, which means `public $tries = 4;` on the class doesn't reach the payload. Neither do `backoff()` methods or attributes like `#[Tries(4)]`. Laravel's worker then uses its own `--tries` and `--backoff`. With an encrypter set the next job is encrypted when the one that ran was or when it has `$shouldBeEncrypted = true`.
+
 For encrypted jobs, pass the app's key:
 
 ```rust
@@ -97,7 +101,7 @@ The decoder takes PHP's checks on untrusted input. Lengths and counts have to fi
 
 ## What it leaves out
 
-Job middleware, batches, Laravel PHP chains (the worker doesn't dispatch the next job of one), unique and overlapping locks, `maxExceptions`, events, a `failed_jobs` table and Redis Cluster. Use `on_failed` to record failures wherever you keep them.
+Job middleware, batches, chain catch callbacks in Rust, unique and overlapping locks, `maxExceptions`, events, a `failed_jobs` table and Redis Cluster. Use `on_failed` to record failures wherever you keep them.
 
 ## Tests
 
