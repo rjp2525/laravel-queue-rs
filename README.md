@@ -99,7 +99,7 @@ let options = WorkerOptions {
 };
 ```
 
-The last argument is the name of the queue connection in `config/queue.php`. `queue:retry` pushes jobs back on it. The row has the layout of Laravel's default `database-uuids` driver with the error's message as the exception. `failed_at` is in UTC. `on_failed` still runs after the row is written. Jobs of Laravel's Rust and Go frameworks aren't written there. sqlx has no SQL Server driver, so SQL Server isn't supported. On MySQL 8 with `caching_sha2_password` turn on sqlx's `mysql-rsa` feature or use TLS.
+The last argument is the name of the queue connection in `config/queue.php`. `queue:retry` pushes jobs back on it. The row has the layout of Laravel's default `database-uuids` driver with the error's message as the exception. `failed_at` is in UTC. `on_failed` still runs after the row is written. Jobs of Laravel's Rust and Go frameworks go to their own table with `NativeFailedJobs`, below. sqlx has no SQL Server driver, so SQL Server isn't supported. On MySQL 8 with `caching_sha2_password` turn on sqlx's `mysql-rsa` feature or use TLS.
 
 ## Laravel's Rust and Go frameworks
 
@@ -114,7 +114,21 @@ worker.on_with("send_email", JobOptions { tries: 3, backoff: "10,60".into(), ..J
 });
 ```
 
-Native payloads carry no retry settings, so `JobOptions` holds them like `#[job(tries = 3)]` does. The worker renews the 60 second lease every 15 seconds while a job runs.
+Native payloads carry no retry settings, so `JobOptions` holds them like `#[job(tries = 3)]` does. A timeout fails the run and it's retried like any other failure. `retry_for` counts whole seconds from `dispatched_at` and a retry whose backoff would end past it fails the job instead. The worker renews the 60 second lease every 15 seconds while a job runs.
+
+With a database feature the worker can keep native jobs that fail for good in the app's `failed_jobs` table. It writes the row the way Laravel Go and Laravel Rust do, so the app's `queue:failed` lists the job and `queue:retry` pushes it back:
+
+```rust
+laravel_queue::sqlx::any::install_default_drivers();
+let pool = laravel_queue::sqlx::AnyPool::connect(&std::env::var("DATABASE_URL")?).await?;
+let options = WorkerOptions {
+    // "redis" is the app's name for the queue connection the worker reads.
+    native_failed_jobs: Some(NativeFailedJobs::new(pool, "failed_jobs", "redis")?),
+    ..WorkerOptions::default()
+};
+```
+
+The row replaces any earlier failure of the same job. `on_failed` still runs after it's written.
 
 The worker continues native chains. Laravel Go and Laravel Rust store chains in different shapes, and it reads both. It copies the rest of the chain as it found it, so the framework that dispatched the chain can still pick it up. A chain that goes on to a batch fails the job, since this crate doesn't run batches.
 

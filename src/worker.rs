@@ -186,6 +186,10 @@ pub struct WorkerOptions {
     /// Where Laravel jobs that fail for good are recorded for `php artisan queue:failed`.
     #[cfg(feature = "database")]
     pub failed_jobs: Option<crate::FailedJobs>,
+    /// Where native jobs that fail for good are recorded for Laravel Go's and Laravel Rust's
+    /// `queue:failed`, before `on_failed` is called.
+    #[cfg(feature = "database")]
+    pub native_failed_jobs: Option<crate::NativeFailedJobs>,
 }
 
 impl Default for WorkerOptions {
@@ -199,6 +203,8 @@ impl Default for WorkerOptions {
             defaults: JobOptions::default(),
             #[cfg(feature = "database")]
             failed_jobs: None,
+            #[cfg(feature = "database")]
+            native_failed_jobs: None,
         }
     }
 }
@@ -465,6 +471,7 @@ impl<D: Driver> Worker<D> {
             timeout: options.timeout,
             retry_until: None,
             fail_on_timeout: options.fail_on_timeout,
+            native: false,
         };
         match &job.kind {
             JobKind::Laravel { payload, .. } => {
@@ -478,6 +485,7 @@ impl<D: Driver> Worker<D> {
                 limits.fail_on_timeout = payload.fail_on_timeout;
             }
             JobKind::Native(payload) => {
+                limits.native = true;
                 limits.retry_until = options
                     .retry_for
                     .map(|d| payload.dispatched_at + d.as_secs() as i64);
@@ -509,6 +517,22 @@ impl<D: Driver> Worker<D> {
                 );
             }
         }
+        #[cfg(feature = "database")]
+        if let Some(table) = &self.options.native_failed_jobs
+            && reserved.native
+        {
+            let id = match &job.kind {
+                JobKind::Native(payload) => payload.id.as_str(),
+                _ => "",
+            };
+            let error = error.to_string();
+            if let Err(e) = table.record(id, &job.queue, &job.body, &error).await {
+                eprintln!(
+                    "laravel-queue: keeping failed job {} failed: {e}",
+                    job.name()
+                );
+            }
+        }
         if let Some(failed) = &self.failed {
             failed(job, error).await;
         }
@@ -528,6 +552,9 @@ struct Limits {
     timeout: Option<Duration>,
     retry_until: Option<i64>,
     fail_on_timeout: bool,
+    /// Native jobs count their `retry_for` like both frameworks: it ends on its last second and
+    /// a retry whose backoff would end past it isn't made.
+    native: bool,
 }
 
 impl Limits {
@@ -535,6 +562,7 @@ impl Limits {
     /// reporting back, say because their worker was killed.
     fn already_exceeded(&self, attempts: u32) -> bool {
         match self.retry_until {
+            Some(until) if self.native => until <= unix_now(),
             Some(until) => unix_now() > until,
             None => self.tries != 0 && attempts > self.tries,
         }
@@ -543,6 +571,7 @@ impl Limits {
     /// `markJobAsFailedIfWillExceedMaxAttempts`: the run that just failed was the last one.
     fn will_exceed(&self, attempts: u32) -> bool {
         match self.retry_until {
+            Some(until) if self.native => until <= unix_now() + self.backoff as i64,
             Some(until) => until <= unix_now(),
             None => self.tries > 0 && attempts >= self.tries,
         }
@@ -561,6 +590,7 @@ mod tests {
             timeout: None,
             retry_until,
             fail_on_timeout: false,
+            native: false,
         };
         assert!(!limits(3, None).will_exceed(2));
         assert!(limits(3, None).will_exceed(3));
@@ -573,6 +603,29 @@ mod tests {
         assert!(!limits(2, None).already_exceeded(2));
         assert!(limits(2, None).already_exceeded(3));
         assert!(!limits(0, None).already_exceeded(3));
+    }
+
+    #[test]
+    fn native_retry_for_rules() {
+        let limits = |backoff, until| Limits {
+            tries: 1,
+            backoff,
+            timeout: None,
+            retry_until: Some(until),
+            fail_on_timeout: false,
+            native: true,
+        };
+        let now = unix_now();
+        assert!(
+            limits(0, now).already_exceeded(1),
+            "the window ends on its last second"
+        );
+        assert!(!limits(0, now + 2).already_exceeded(9));
+        assert!(!limits(5, now + 10).will_exceed(9));
+        assert!(
+            limits(10, now + 10).will_exceed(1),
+            "the backoff would end past the window"
+        );
     }
 
     #[test]

@@ -35,6 +35,8 @@ mod encrypter;
 #[cfg(feature = "database")]
 mod failed;
 mod horizon;
+#[cfg(feature = "database")]
+mod native_failed;
 mod payload;
 pub mod php;
 mod queue;
@@ -50,6 +52,8 @@ pub use encrypter::Encrypter;
 #[cfg(feature = "database")]
 pub use failed::FailedJobs;
 pub use horizon::{HorizonConfig, HorizonQueue, HorizonTrim};
+#[cfg(feature = "database")]
+pub use native_failed::NativeFailedJobs;
 pub use payload::{
     CALL_QUEUED_HANDLER, LaravelVersion, NATIVE_VERSION, NativePayload, Payload, PayloadData,
     backoff_seconds,
