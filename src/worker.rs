@@ -183,6 +183,9 @@ pub struct WorkerOptions {
     pub encrypter: Option<Encrypter>,
     /// Rules for jobs whose handler was registered without its own.
     pub defaults: JobOptions,
+    /// Where Laravel jobs that fail for good are recorded for `php artisan queue:failed`.
+    #[cfg(feature = "database")]
+    pub failed_jobs: Option<crate::FailedJobs>,
 }
 
 impl Default for WorkerOptions {
@@ -194,6 +197,8 @@ impl Default for WorkerOptions {
             stop_when_empty: false,
             encrypter: None,
             defaults: JobOptions::default(),
+            #[cfg(feature = "database")]
+            failed_jobs: None,
         }
     }
 }
@@ -251,7 +256,8 @@ impl<D: Driver> Worker<D> {
     }
 
     /// Called once a job has failed for good and was removed from the queue, like a job's
-    /// `failed()` method and the `failed_jobs` table together.
+    /// `failed()` method. It runs after the job is recorded in
+    /// [`failed_jobs`](WorkerOptions::failed_jobs), if that's set.
     pub fn on_failed<F, Fut>(&mut self, callback: F) -> &mut Self
     where
         F: Fn(Arc<Job>, JobError) -> Fut + Send + Sync + 'static,
@@ -481,13 +487,27 @@ impl<D: Driver> Worker<D> {
         limits
     }
 
-    /// Removes the job for good and tells the failure callback.
+    /// Removes the job for good, records it and tells the failure callback.
     async fn fail(&self, reserved: &Reserved, job: Arc<Job>, error: JobError) {
         if let Err(e) = self.driver.fail(reserved, &error).await {
             eprintln!(
                 "laravel-queue: deleting failed job {} failed: {e}",
                 job.name()
             );
+        }
+        #[cfg(feature = "database")]
+        if let (Some(table), JobKind::Laravel { payload, .. }) =
+            (&self.options.failed_jobs, &job.kind)
+        {
+            let logged = table
+                .log(&payload.uuid, &job.queue, &job.body, &error.to_string())
+                .await;
+            if let Err(e) = logged {
+                eprintln!(
+                    "laravel-queue: recording failed job {} failed: {e}",
+                    job.name()
+                );
+            }
         }
         if let Some(failed) = &self.failed {
             failed(job, error).await;

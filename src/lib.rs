@@ -29,7 +29,11 @@
 //! # }
 //! ```
 
+#[cfg(feature = "database")]
+mod database;
 mod encrypter;
+#[cfg(feature = "database")]
+mod failed;
 mod horizon;
 mod payload;
 pub mod php;
@@ -38,8 +42,13 @@ mod worker;
 
 /// The redis crate this one is built on, for its `Client`.
 pub use ::redis;
+/// The sqlx crate the database features are built on, for its `AnyPool`.
+#[cfg(feature = "database")]
+pub use ::sqlx;
 
 pub use encrypter::Encrypter;
+#[cfg(feature = "database")]
+pub use failed::FailedJobs;
 pub use horizon::{HorizonConfig, HorizonQueue, HorizonTrim};
 pub use payload::{
     CALL_QUEUED_HANDLER, LaravelVersion, NATIVE_VERSION, NativePayload, Payload, PayloadData,
@@ -59,6 +68,9 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Redis(#[from] redis::RedisError),
+    #[cfg(feature = "database")]
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
     /// A bad key or cipher, a payload that fails its MAC or a command that can't be read.
     #[error("{0}")]
     Invalid(String),

@@ -80,6 +80,27 @@ let worker = Worker::new(horizon, WorkerOptions::default());
 
 Set `HorizonConfig::prefix` if your app's `horizon.prefix` isn't `laravel_horizon:`. Jobs from Rust are plain jobs that are never silenced, and their tags are the ones in the payload. Failed jobs record the error's message where PHP records the exception with its stack trace. Keep `php artisan horizon` running somewhere, since it trims Horizon's lists and takes the metric snapshots.
 
+## Failed jobs in Laravel's table
+
+Turn on a database feature (`mysql`, `postgres` or `sqlite`) and the worker can record the Laravel jobs that fail for good in Laravel's `failed_jobs` table. Then `php artisan queue:failed` lists them and `queue:retry` puts them back for PHP to run.
+
+```toml
+laravel-queue = { git = "https://github.com/rjp2525/laravel-queue-rs", features = ["postgres"] }
+```
+
+```rust
+use laravel_queue::FailedJobs;
+
+laravel_queue::sqlx::any::install_default_drivers();
+let pool = laravel_queue::sqlx::AnyPool::connect("postgres://forge:secret@127.0.0.1/forge").await?;
+let options = WorkerOptions {
+    failed_jobs: Some(FailedJobs::new(pool, "failed_jobs", "redis")?),
+    ..WorkerOptions::default()
+};
+```
+
+The last argument is the name of the queue connection in `config/queue.php`. `queue:retry` pushes jobs back on it. The row has the layout of Laravel's default `database-uuids` driver with the error's message as the exception. `failed_at` is in UTC. `on_failed` still runs after the row is written. Jobs of Laravel's Rust and Go frameworks aren't written there. sqlx has no SQL Server driver, so SQL Server isn't supported. On MySQL 8 with `caching_sha2_password` turn on sqlx's `mysql-rsa` feature or use TLS.
+
 ## Laravel's Rust and Go frameworks
 
 ```rust
@@ -110,11 +131,11 @@ The decoder takes PHP's checks on untrusted input. Lengths and counts have to fi
 
 ## What it leaves out
 
-Job middleware, batches, Laravel PHP chains (the worker doesn't dispatch the next job of one), unique and overlapping locks, `maxExceptions`, events, a `failed_jobs` table and Redis Cluster. Horizon's supervisors, trimming and metric snapshots stay with `php artisan horizon`. Use `on_failed` to record failures wherever you keep them.
+Job middleware, batches, Laravel PHP chains (the worker doesn't dispatch the next job of one), unique and overlapping locks, `maxExceptions`, events and Redis Cluster. Horizon's supervisors, trimming and metric snapshots stay with `php artisan horizon`. Without a database feature use `on_failed` to record failures wherever you keep them.
 
 ## Tests
 
-`cargo test` runs everything. The PHP differential test needs `php` on the path and the Redis tests need Redis on `127.0.0.1:6391` (database 3). Both skip themselves when those aren't there. `tests/laravel_interop.rs` runs Laravel's own `RedisQueue` against this crate when `LARAVEL_VENDOR` points at a Composer `vendor/autoload.php` with illuminate/queue, illuminate/redis and predis/predis.
+`cargo test` runs everything. The PHP differential test needs `php` on the path and the Redis tests need Redis on `127.0.0.1:6391` (database 3). Both skip themselves when those aren't there. `cargo test --all-features` adds the database tests. They use a SQLite file and also MySQL and Postgres when `MYSQL_URL` and `POSTGRES_URL` point at one. `tests/laravel_interop.rs` runs Laravel's own `RedisQueue` against this crate when `LARAVEL_VENDOR` points at a Composer `vendor/autoload.php` with illuminate/queue, illuminate/redis and predis/predis.
 
 ## License
 
