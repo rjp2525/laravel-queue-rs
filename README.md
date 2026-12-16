@@ -82,6 +82,8 @@ worker.on_with("send_email", JobOptions { tries: 3, backoff: "10,60".into(), ..J
 
 Native payloads carry no retry settings, so `JobOptions` holds them like `#[job(tries = 3)]` does. The worker renews the 60 second lease every 15 seconds while a job runs.
 
+The worker continues native chains. Laravel Go and Laravel Rust store chains in different shapes, and it reads both. It copies the rest of the chain as it found it, so the framework that dispatched the chain can still pick it up. A chain that goes on to a batch fails the job, since this crate doesn't run batches.
+
 ## PHP serialization
 
 `php::serialize` and `php::unserialize` match PHP byte for byte, floats included. They handle arrays, objects with mangled private and protected properties, enums, `r:` and `R:` references and `Serializable` objects. `ModelIdentifier` reads and writes what `SerializesModels` stores.
@@ -95,7 +97,7 @@ The decoder takes PHP's checks on untrusted input. Lengths and counts have to fi
 
 ## What it leaves out
 
-Job middleware, batches, chains (the worker doesn't dispatch the next job of a chain), unique and overlapping locks, `maxExceptions`, events, a `failed_jobs` table and Redis Cluster. Use `on_failed` to record failures wherever you keep them.
+Job middleware, batches, Laravel PHP chains (the worker doesn't dispatch the next job of one), unique and overlapping locks, `maxExceptions`, events, a `failed_jobs` table and Redis Cluster. Use `on_failed` to record failures wherever you keep them.
 
 ## Tests
 

@@ -610,6 +610,10 @@ impl Driver for NativeQueue {
         self.owned(&NATIVE_RENEW, job, Some(millis_from_now(LEASE)))
             .await
     }
+
+    async fn push_chained(&self, queue: &str, payload: &str) -> Result<()> {
+        self.push(queue, payload, Duration::ZERO).await
+    }
 }
 
 /// A dedicated connection for `BLPOP`, which would stall every other command on a shared one.

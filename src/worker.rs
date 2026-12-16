@@ -11,7 +11,9 @@ use serde_json::Value as Json;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::payload::{NATIVE_VERSION, NativePayload, Payload, backoff_seconds, unix_now};
+use crate::payload::{
+    NATIVE_VERSION, NativePayload, Payload, backoff_seconds, next_in_chain, unix_now,
+};
 use crate::{Encrypter, Result, php};
 
 /// A queue a [`Worker`] takes jobs from: [`LaravelQueue`](crate::LaravelQueue) or
@@ -25,6 +27,18 @@ pub trait Driver: Send + Sync + 'static {
     fn release(&self, job: &Reserved, delay: Duration) -> impl Future<Output = Result<()>> + Send;
     /// Extends a reservation while the job runs.
     fn renew(&self, job: &Reserved) -> impl Future<Output = Result<()>> + Send;
+    /// Queues the next job of a native chain.
+    fn push_chained(
+        &self,
+        _queue: &str,
+        _payload: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async {
+            Err(crate::Error::Invalid(
+                "this queue can't hold native jobs".into(),
+            ))
+        }
+    }
 }
 
 /// A job a [`Driver`] reserved.
@@ -325,7 +339,16 @@ impl<D: Driver> Worker<D> {
         };
 
         let outcome = match result {
-            Ok(()) => self.driver.delete(&reserved).await,
+            Ok(()) => match self.continue_chain(&job).await {
+                Ok(()) => self.driver.delete(&reserved).await,
+                Err(error @ crate::Error::Invalid(_)) => {
+                    let error = format!("the chain of {} can't continue: {error}", job.name());
+                    return self
+                        .fail(&reserved, job, JobError::Fail(error.into()))
+                        .await;
+                }
+                Err(error) => Err(error),
+            },
             Err(JobError::Release(delay)) => self.driver.release(&reserved, delay).await,
             Err(error @ JobError::Fail(_)) => return self.fail(&reserved, job, error).await,
             Err(error)
@@ -341,6 +364,22 @@ impl<D: Driver> Worker<D> {
         };
         if let Err(e) = outcome {
             eprintln!("laravel-queue: finishing {} failed: {e}", job.name());
+        }
+    }
+
+    /// Dispatches the next job of a native job's chain. A chain that can't continue is
+    /// [`Error::Invalid`](crate::Error::Invalid).
+    async fn continue_chain(&self, job: &Job) -> Result<()> {
+        if !matches!(job.kind, JobKind::Native(_)) {
+            return Ok(());
+        }
+        let next = next_in_chain(&job.body, &job.queue).map_err(|e| match e {
+            crate::Error::Json(e) => crate::Error::Invalid(e.to_string()),
+            e => e,
+        })?;
+        match next {
+            Some((queue, payload)) => self.driver.push_chained(&queue, &payload).await,
+            None => Ok(()),
         }
     }
 
