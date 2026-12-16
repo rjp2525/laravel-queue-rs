@@ -44,13 +44,23 @@ impl LaravelVersion {
     /// upgraded from 11 keeps its old config, so check
     /// `php artisan tinker --execute="echo config('database.redis.options.prefix');"` when in doubt.
     pub fn redis_prefix(self, app_name: &str) -> String {
+        self.prefix(app_name, "database")
+    }
+
+    /// The cache prefix a fresh app of this version uses for `APP_NAME`, `config('cache.prefix')`:
+    /// `{slug}_cache_` in Laravel 10 and 11, `{slug}-cache-` from 12. `CACHE_PREFIX` overrides it.
+    pub fn cache_prefix(self, app_name: &str) -> String {
+        self.prefix(app_name, "cache")
+    }
+
+    fn prefix(self, app_name: &str, kind: &str) -> String {
         let sep = if self <= Self::V11 { '_' } else { '-' };
         let name = if app_name.is_empty() {
             "laravel"
         } else {
             app_name
         };
-        format!("{}{sep}database{sep}", slug(name, sep))
+        format!("{}{sep}{kind}{sep}", slug(name, sep))
     }
 
     /// The oldest version that writes the keys this payload carries. `None` when it isn't a
@@ -595,6 +605,8 @@ mod tests {
             LaravelVersion::V12.redis_prefix("Foo.Bar@Baz"),
             "foobar-at-baz-database-"
         );
+        assert_eq!(LaravelVersion::V11.cache_prefix("My App"), "my_app_cache_");
+        assert_eq!(LaravelVersion::V12.cache_prefix(""), "laravel-cache-");
     }
 
     #[test]

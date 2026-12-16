@@ -29,6 +29,7 @@
 //! # }
 //! ```
 
+mod cache;
 #[cfg(feature = "database")]
 mod database;
 mod encrypter;
@@ -48,6 +49,7 @@ pub use ::redis;
 #[cfg(feature = "database")]
 pub use ::sqlx;
 
+pub use cache::Cache;
 pub use encrypter::Encrypter;
 #[cfg(feature = "database")]
 pub use failed::FailedJobs;
