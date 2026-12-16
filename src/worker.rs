@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 use crate::payload::{
     NATIVE_VERSION, NativePayload, Payload, backoff_seconds, next_in_chain, unix_now,
 };
-use crate::{Encrypter, Result, php};
+use crate::{Cache, Encrypter, Result, php};
 
 /// A queue a [`Worker`] takes jobs from: [`LaravelQueue`](crate::LaravelQueue) or
 /// [`NativeQueue`](crate::NativeQueue).
@@ -183,6 +183,9 @@ pub struct WorkerOptions {
     pub encrypter: Option<Encrypter>,
     /// Rules for jobs whose handler was registered without its own.
     pub defaults: JobOptions,
+    /// The name of the connection this worker's queue is in `config/queue.php`. A Laravel chain
+    /// that continues on another connection fails.
+    pub connection: String,
     /// Where Laravel jobs that fail for good are recorded for `php artisan queue:failed`.
     #[cfg(feature = "database")]
     pub failed_jobs: Option<crate::FailedJobs>,
@@ -190,6 +193,9 @@ pub struct WorkerOptions {
     /// `queue:failed`, before `on_failed` is called.
     #[cfg(feature = "database")]
     pub native_failed_jobs: Option<crate::NativeFailedJobs>,
+    /// The app's cache. With it the worker stops after `php artisan queue:restart` and leaves
+    /// a queue alone while `queue:pause` holds it, like `queue:work`.
+    pub cache: Option<Cache>,
 }
 
 impl Default for WorkerOptions {
@@ -201,10 +207,12 @@ impl Default for WorkerOptions {
             stop_when_empty: false,
             encrypter: None,
             defaults: JobOptions::default(),
+            connection: "redis".into(),
             #[cfg(feature = "database")]
             failed_jobs: None,
             #[cfg(feature = "database")]
             native_failed_jobs: None,
+            cache: None,
         }
     }
 }
@@ -280,6 +288,7 @@ impl<D: Driver> Worker<D> {
         let slots = Arc::new(Semaphore::new(worker.options.concurrency.max(1)));
         let mut running = JoinSet::new();
         tokio::pin!(shutdown);
+        let last_restart = worker.restart_signal().await.ok().flatten();
         loop {
             let slot = tokio::select! {
                 biased;
@@ -287,10 +296,15 @@ impl<D: Driver> Worker<D> {
                 slot = slots.clone().acquire_owned() => slot.expect("the semaphore is never closed"),
             };
             while running.try_join_next().is_some() {}
+            match worker.restart_signal().await {
+                Ok(signal) if signal != last_restart => break,
+                Ok(_) => {}
+                Err(e) => eprintln!("laravel-queue: reading the restart signal failed: {e}"),
+            }
             let popped = tokio::select! {
                 biased;
                 () = &mut shutdown => break,
-                popped = worker.driver.pop(&worker.options.queue) => popped,
+                popped = worker.pop() => popped,
             };
             match popped {
                 Ok(Some(reserved)) => {
@@ -317,6 +331,32 @@ impl<D: Driver> Worker<D> {
             }
         }
         while running.join_next().await.is_some() {}
+    }
+
+    /// The time `queue:restart` stores.
+    async fn restart_signal(&self) -> Result<Option<php::Value>> {
+        match &self.options.cache {
+            Some(cache) => cache.get("illuminate:queue:restart").await,
+            None => Ok(None),
+        }
+    }
+
+    /// Pops a job unless the queue is paused, which looks like an empty queue as in
+    /// `Worker::getNextJob`. Laravel 13's `Queue::pauseAll` pauses every queue.
+    async fn pop(&self) -> Result<Option<Reserved>> {
+        let queue = &self.options.queue;
+        if let Some(cache) = &self.options.cache {
+            let one = format!(
+                "illuminate:queue:paused:{}:{queue}",
+                self.options.connection
+            );
+            for key in ["illuminate:queues:paused", &one] {
+                if cache.get(key).await?.and_then(|v| v.as_bool()) == Some(true) {
+                    return Ok(None);
+                }
+            }
+        }
+        self.driver.pop(queue).await
     }
 
     async fn process(&self, reserved: Reserved) {

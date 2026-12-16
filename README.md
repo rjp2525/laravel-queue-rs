@@ -101,6 +101,23 @@ let options = WorkerOptions {
 
 The last argument is the name of the queue connection in `config/queue.php`. `queue:retry` pushes jobs back on it. The row has the layout of Laravel's default `database-uuids` driver with the error's message as the exception. `failed_at` is in UTC. `on_failed` still runs after the row is written. Jobs of Laravel's Rust and Go frameworks go to their own table with `NativeFailedJobs`, below. sqlx has no SQL Server driver, so SQL Server isn't supported. On MySQL 8 with `caching_sha2_password` turn on sqlx's `mysql-rsa` feature or use TLS.
 
+## `queue:restart` and `queue:pause`
+
+Laravel keeps these signals in the app's cache. Give the worker the cache and it stops once `php artisan queue:restart` runs and leaves a queue alone while `queue:pause` (or Laravel 13's `Queue::pauseAll()`) holds it. Running jobs finish and `run` returns, so let your process manager start it again.
+
+```rust
+// CACHE_STORE=redis: values on the cache connection (REDIS_CACHE_DB, 1 by default) and locks
+// on the default one. The prefix is the Redis prefix followed by the cache prefix.
+let cache = Cache::redis(
+    redis::Client::open("redis://127.0.0.1/1")?,
+    redis::Client::open("redis://127.0.0.1/0")?,
+    format!("{}{}", LaravelVersion::V13.redis_prefix("Laravel"), LaravelVersion::V13.cache_prefix("Laravel")),
+).await?;
+let options = WorkerOptions { cache: Some(cache), ..WorkerOptions::default() };
+```
+
+`CACHE_STORE=database`, Laravel's default since 11, needs the `database` feature and one of `mysql`, `postgres` or `sqlite`. Install the sqlx drivers as above, then call `Cache::database(pool, "laravel-cache-")` on the `AnyPool`. `queue:pause` names a connection, so set `WorkerOptions::connection` if yours isn't called `redis`.
+
 ## Laravel's Rust and Go frameworks
 
 ```rust
@@ -145,11 +162,11 @@ The decoder takes PHP's checks on untrusted input. Lengths and counts have to fi
 
 ## What it leaves out
 
-Job middleware, batches, Laravel PHP chains (the worker doesn't dispatch the next job of one), unique and overlapping locks, `maxExceptions`, events and Redis Cluster. Horizon's supervisors, trimming and metric snapshots stay with `php artisan horizon`. Without a database feature use `on_failed` to record failures wherever you keep them.
+Job middleware, batches, Laravel PHP chains (the worker doesn't dispatch the next job of one), unique and overlapping locks, `maxExceptions`, events, cache stores other than `redis` and `database`, SQL Server and Redis Cluster. Horizon's supervisors, trimming and metric snapshots stay with `php artisan horizon`. Without a database feature use `on_failed` to record failures wherever you keep them.
 
 ## Tests
 
-`cargo test` runs everything. The PHP differential test needs `php` on the path and the Redis tests need Redis on `127.0.0.1:6391` (database 3). Both skip themselves when those aren't there. `cargo test --all-features` adds the database tests. They use a SQLite file and also MySQL and Postgres when `MYSQL_URL` and `POSTGRES_URL` point at one. `tests/laravel_interop.rs` runs Laravel's own `RedisQueue` against this crate when `LARAVEL_VENDOR` points at a Composer `vendor/autoload.php` with illuminate/queue, illuminate/redis and predis/predis.
+`cargo test` runs everything. The PHP differential test needs `php` on the path and the Redis tests need Redis on `127.0.0.1:6391` (database 3). Both skip themselves when those aren't there. `cargo test --all-features` adds the database tests, the cache one included. They use a SQLite file and also MySQL and Postgres when `MYSQL_URL` and `POSTGRES_URL` point at one. `tests/laravel_interop.rs` runs Laravel's own `RedisQueue` against this crate when `LARAVEL_VENDOR` points at a Composer `vendor/autoload.php` with illuminate/queue, illuminate/redis and predis/predis.
 
 ## License
 

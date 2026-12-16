@@ -49,6 +49,22 @@ impl Dialect {
         out.push_str(rest);
         AssertSqlSafe(out)
     }
+
+    /// A quoted column name, for names like `key` that MySQL reserves.
+    pub(crate) fn quote(self, column: &str) -> String {
+        match self {
+            Self::MySql => format!("`{column}`"),
+            _ => format!("\"{column}\""),
+        }
+    }
+
+    /// The row lock to end a `SELECT` with inside a transaction. SQLite locks the whole file.
+    pub(crate) fn lock_for_update(self) -> &'static str {
+        match self {
+            Self::Sqlite => "",
+            _ => " FOR UPDATE",
+        }
+    }
 }
 
 /// The current time in UTC as `2006-01-02 15:04:05.000000`, which Laravel Go and Laravel Rust
@@ -108,6 +124,9 @@ mod tests {
             Dialect::Postgres.sql(query).0,
             "UPDATE t SET a = $1 WHERE id = $2"
         );
+        assert_eq!(Dialect::MySql.quote("key"), "`key`");
+        assert_eq!(Dialect::Postgres.quote("key"), "\"key\"");
+        assert_eq!(Dialect::Sqlite.lock_for_update(), "");
     }
 
     #[test]
