@@ -9,6 +9,10 @@
 /// in half of a 2 MiB thread stack in a debug build. No real job nests that deep.
 pub const MAX_DEPTH: usize = 512;
 
+/// How many `C:` payloads deep [`unserialize`] decodes. Each level recurses on the thread's
+/// stack. Deeper payloads are kept as bytes and take no slots.
+const MAX_PAYLOAD_DEPTH: usize = 32;
+
 /// The class Laravel's `SerializesModels` stores models as.
 pub const MODEL_IDENTIFIER: &str = "Illuminate\\Contracts\\Database\\ModelIdentifier";
 
@@ -35,8 +39,14 @@ pub enum Value {
     },
     /// `E:11:"Suit:Hearts";`, a PHP 8.1 enum case.
     Enum { class: String, case: String },
-    /// `C:3:"Foo":4:{data}`, an object implementing `Serializable`, kept opaque.
-    Custom { class: String, data: Vec<u8> },
+    /// `C:3:"Foo":4:{data}`, an object implementing `Serializable`. `data` is the payload as
+    /// PHP wrote it, which [`serialize`] writes back. `value` is that payload decoded when it is
+    /// one serialized value, as it is for classes that call `serialize()` inside `serialize()`.
+    Custom {
+        class: String,
+        data: Vec<u8>,
+        value: Option<Box<Value>>,
+    },
     /// `R:n;`, a PHP reference (`&$x`) to slot `n`.
     Ref(usize),
     /// `r:n;`, the same object instance as slot `n`.
@@ -233,14 +243,16 @@ impl Value {
                     return Some(v);
                 }
             }
-            if let Value::Array(items)
-            | Value::Object {
-                properties: items, ..
-            } = v
-            {
-                return items.iter().find_map(|(_, v)| walk(v, n));
+            match v {
+                Value::Array(items)
+                | Value::Object {
+                    properties: items, ..
+                } => items.iter().find_map(|(_, v)| walk(v, n)),
+                Value::Custom {
+                    value: Some(inner), ..
+                } => walk(inner, n),
+                _ => None,
             }
-            None
         }
         if n == 0 {
             return None;
@@ -304,7 +316,7 @@ fn write_leaf(out: &mut Vec<u8>, value: &Value) {
             let name = format!("{class}:{case}");
             out.extend_from_slice(format!("E:{}:\"{name}\";", name.len()).as_bytes());
         }
-        Value::Custom { class, data } => {
+        Value::Custom { class, data, .. } => {
             out.extend_from_slice(
                 format!("C:{}:\"{class}\":{}:{{", class.len(), data.len()).as_bytes(),
             );
@@ -389,6 +401,8 @@ pub fn unserialize(data: &[u8]) -> Result<Value, Error> {
         data,
         pos: 0,
         slots: Vec::new(),
+        depth: 0,
+        payloads: 0,
     }
     .value()
 }
@@ -406,6 +420,10 @@ struct Parser<'a> {
     pos: usize,
     /// One entry per `unserialize()` slot, true when it holds an object (what `r:` may point at).
     slots: Vec<bool>,
+    /// How deep the `C:` payload being parsed sits, in containers.
+    depth: usize,
+    /// How many `C:` payloads deep it sits.
+    payloads: usize,
 }
 
 impl Parser<'_> {
@@ -556,6 +574,26 @@ impl Parser<'_> {
         }
     }
 
+    /// The `C:` payload that ends here, decoded the way `unserialize()` inside
+    /// `Serializable::unserialize()` reads it: it shares the slot table, so `r:` can point outside
+    /// the payload. A payload that isn't exactly one value takes no slots.
+    fn nested(&mut self, start: usize, depth: usize) -> Option<Value> {
+        let before = self.slots.len();
+        let mut sub = Parser {
+            data: &self.data[..self.pos],
+            pos: start,
+            slots: std::mem::take(&mut self.slots),
+            depth,
+            payloads: self.payloads + 1,
+        };
+        let value = sub.value().ok().filter(|_| sub.pos == sub.data.len());
+        self.slots = sub.slots;
+        if value.is_none() {
+            self.slots.truncate(before);
+        }
+        value
+    }
+
     /// Parses one value. Containers go on an explicit stack rather than the thread's, so
     /// MAX_DEPTH levels cost heap.
     fn value(&mut self) -> Result<Value, Error> {
@@ -617,7 +655,7 @@ impl Parser<'_> {
                 self.slots[slot] = true;
                 Some(self.class()?)
             }
-            _ => return self.leaf(tag, slot).map(Some),
+            _ => return self.leaf(tag, slot, self.depth + open.len()).map(Some),
         };
         let count = self.uint(b':')?;
         self.eat(b"{")?;
@@ -627,7 +665,7 @@ impl Parser<'_> {
             return self.fail("count exceeds the input");
         }
         // PHP skips the depth check for an empty array, not for an empty object.
-        if (count > 0 || class.is_some()) && open.len() >= MAX_DEPTH {
+        if (count > 0 || class.is_some()) && self.depth + open.len() >= MAX_DEPTH {
             return self.fail("maximum depth exceeded");
         }
         open.push(Open {
@@ -639,7 +677,7 @@ impl Parser<'_> {
         Ok(None)
     }
 
-    fn leaf(&mut self, tag: u8, slot: usize) -> Result<Value, Error> {
+    fn leaf(&mut self, tag: u8, slot: usize, depth: usize) -> Result<Value, Error> {
         self.slots[slot] = matches!(tag, b'C' | b'E' | b'r');
         Ok(match tag {
             b'N' => {
@@ -667,9 +705,14 @@ impl Parser<'_> {
                 let class = self.class()?;
                 let len = self.uint(b':')?;
                 self.eat(b"{")?;
+                let start = self.pos;
                 let data = self.bytes(len)?.to_vec();
+                let value = (depth + 1 < MAX_DEPTH && self.payloads < MAX_PAYLOAD_DEPTH)
+                    .then(|| self.nested(start, depth + 1))
+                    .flatten()
+                    .map(Box::new);
                 self.eat(b"}")?;
-                Value::Custom { class, data }
+                Value::Custom { class, data, value }
             }
             b'E' => {
                 self.eat(b"E:")?;
@@ -756,6 +799,141 @@ impl ModelIdentifier {
                 ("collectionClass", self.collection_class.as_deref().into()),
             ],
         )
+    }
+}
+
+/// A PHP `DateTime`, `DateTimeImmutable` or Carbon object in the parts PHP serializes it with.
+/// Rust's standard library has no time zones, so the zone stays as PHP wrote it.
+/// [`system_time`](Self::system_time) converts when the zone is a fixed offset or UTC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DateTime {
+    /// Such as `Carbon\Carbon` or `DateTimeImmutable`.
+    pub class: String,
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub microsecond: u32,
+    /// 1 for an offset like `+05:30`, 2 for an abbreviation like `EST`, 3 for an identifier
+    /// like `Europe/Paris`.
+    pub timezone_type: i64,
+    pub timezone: String,
+}
+
+impl DateTime {
+    /// Reads any object PHP serialized with `date`, `timezone_type` and `timezone`.
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let Value::Object { class, .. } = value else {
+            return None;
+        };
+        // "2026-12-15 10:30:45.123456", with a leading "-" for years before 1.
+        let date = value.get("date")?.as_str()?;
+        let (negative, date) = match date.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, date),
+        };
+        let mut parts = date.split(['-', ' ', ':', '.']).map(str::parse::<u32>);
+        let mut next = || parts.next()?.ok();
+        let year = i32::try_from(next()?).ok()?;
+        let parsed = Self {
+            class: class.clone(),
+            year: if negative { -year } else { year },
+            month: next()?.try_into().ok()?,
+            day: next()?.try_into().ok()?,
+            hour: next()?.try_into().ok()?,
+            minute: next()?.try_into().ok()?,
+            second: next()?.try_into().ok()?,
+            microsecond: next()?,
+            timezone_type: value.get("timezone_type")?.as_int()?,
+            timezone: value.get("timezone")?.as_str()?.into(),
+        };
+        next().is_none().then_some(parsed)
+    }
+
+    /// The object PHP serializes, with its date written the way PHP writes it.
+    pub fn to_value(&self) -> Value {
+        let sign = if self.year < 0 { "-" } else { "" };
+        let date = format!(
+            "{sign}{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
+            self.year.unsigned_abs(),
+            self.month,
+            self.day,
+            self.hour,
+            self.minute,
+            self.second,
+            self.microsecond
+        );
+        Value::object(
+            &self.class,
+            [
+                ("date", date.into()),
+                ("timezone_type", Value::Int(self.timezone_type)),
+                ("timezone", self.timezone.as_str().into()),
+            ],
+        )
+    }
+
+    /// The offset from UTC in seconds, when the zone is an offset or UTC. Other zones need a
+    /// time zone database.
+    pub fn utc_offset(&self) -> Option<i32> {
+        let zone = self.timezone.as_str();
+        if self.timezone_type != 1 {
+            return matches!(zone, "UTC" | "Z" | "GMT" | "utc" | "z").then_some(0);
+        }
+        let (sign, rest) = match zone.as_bytes().first()? {
+            b'+' => (1, &zone[1..]),
+            b'-' => (-1, &zone[1..]),
+            _ => return None,
+        };
+        let (hours, minutes) = rest.split_once(':')?;
+        Some(sign * (hours.parse::<i32>().ok()? * 3600 + minutes.parse::<i32>().ok()? * 60))
+    }
+
+    /// The instant, when [`utc_offset`](Self::utc_offset) knows the zone.
+    pub fn system_time(&self) -> Option<std::time::SystemTime> {
+        // Days since 1970-01-01 in the proleptic Gregorian calendar (Howard Hinnant's algorithm).
+        let (y, m, d) = (
+            i64::from(self.year) - i64::from(self.month <= 2),
+            i64::from(self.month),
+            i64::from(self.day),
+        );
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+        let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+        let seconds = days * 86_400
+            + i64::from(self.hour) * 3600
+            + i64::from(self.minute) * 60
+            + i64::from(self.second)
+            - i64::from(self.utc_offset()?);
+        let whole = std::time::Duration::from_secs(seconds.unsigned_abs());
+        let at = if seconds >= 0 {
+            std::time::UNIX_EPOCH.checked_add(whole)?
+        } else {
+            std::time::UNIX_EPOCH.checked_sub(whole)?
+        };
+        at.checked_add(std::time::Duration::from_micros(self.microsecond.into()))
+    }
+}
+
+/// The class of Laravel's base collection.
+pub const COLLECTION: &str = "Illuminate\\Support\\Collection";
+/// The class of Eloquent's collection.
+pub const ELOQUENT_COLLECTION: &str = "Illuminate\\Database\\Eloquent\\Collection";
+
+impl Value {
+    /// The items of an `Illuminate\Support\Collection` or an Eloquent collection. A job that uses
+    /// `SerializesModels` stores Eloquent collections as a [`ModelIdentifier`] instead.
+    pub fn collection_items(&self) -> Option<&[(Key, Value)]> {
+        match self.class()? {
+            COLLECTION | ELOQUENT_COLLECTION => match self.get("items")? {
+                Value::Array(items) => Some(items),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }
 
@@ -896,6 +1074,123 @@ mod tests {
                 .message,
             "maximum depth exceeded"
         );
+    }
+
+    fn fixture(name: &str) -> (String, Value) {
+        let fixtures: std::collections::HashMap<String, String> =
+            serde_json::from_str(include_str!("../tests/fixtures/php_objects.json")).unwrap();
+        let s = fixtures[name].clone();
+        let v = unserialize(s.as_bytes()).unwrap();
+        assert_eq!(String::from_utf8_lossy(&serialize(&v)), s, "{name}");
+        (s, v)
+    }
+
+    #[test]
+    fn serializable_objects_keep_and_decode_their_payload() {
+        let (_, raw) = fixture("serializable_raw");
+        let Value::Custom { class, data, value } = raw else {
+            panic!()
+        };
+        assert_eq!(
+            (class.as_str(), data.as_slice()),
+            ("Token", &br#"v1|abc{}""#[..])
+        );
+        assert_eq!(value, None);
+
+        let (_, nested) = fixture("serializable_nested");
+        let Value::Custom {
+            value: Some(inner), ..
+        } = nested
+        else {
+            panic!()
+        };
+        assert_eq!(inner.get("k").and_then(Value::as_str), Some("v"));
+        let when = DateTime::from_value(inner.get("when").unwrap()).unwrap();
+        assert_eq!((when.year, when.month, when.day), (2026, 12, 15));
+
+        // PHP shares the slot table with the payload, so r:2 is the stdClass.
+        let (_, shared) = fixture("serializable_shared_ref");
+        assert_eq!(shared.slot(2).and_then(Value::class), Some("stdClass"));
+        assert_eq!(shared.slot(4).and_then(Value::class), Some("Box"));
+        assert_eq!(shared.slot(5), Some(&Value::ObjectRef(2)));
+        assert_eq!(shared.slot(8), Some(&Value::from("deep")));
+    }
+
+    #[test]
+    fn serializable_payload_slots_match_php() {
+        // Checked against PHP 8.5: a bad payload takes no slot, so r:4 is the second object.
+        let v = unserialize(br#"a:3:{i:0;C:1:"A":4:{i:1;}i:1;C:1:"A":3:{i:1}i:2;r:4;}"#).unwrap();
+        assert!(matches!(v.slot(4), Some(Value::Custom { value: None, .. })));
+        let v = unserialize(br#"a:2:{i:0;C:1:"A":14:{a:1:{i:0;r:2;}}i:1;r:3;}"#);
+        assert_eq!(v.unwrap_err().message, "object reference out of range");
+        // A payload can't reach past its own end.
+        let v = unserialize(br#"a:1:{i:0;C:1:"A":5:{s:9:"}}xxxxxxxxx"#).unwrap();
+        assert!(matches!(
+            v.get("0"),
+            Some(Value::Custom { value: None, .. })
+        ));
+
+        let deep = (0..MAX_DEPTH + 100).fold("N;".to_owned(), |inner, _| {
+            format!("C:1:\"A\":{}:{{{inner}}}", inner.len())
+        });
+        let v = unserialize(deep.as_bytes()).unwrap();
+        assert_eq!(serialize(&v), deep.as_bytes());
+    }
+
+    #[test]
+    fn dates() {
+        let utc = |name| DateTime::from_value(&fixture(name).1).unwrap();
+        let at = |secs: u64, micros: u32| {
+            std::time::UNIX_EPOCH + std::time::Duration::new(secs, micros * 1000)
+        };
+        let c = utc("carbon_utc");
+        assert_eq!(c.class, "Carbon\\Carbon");
+        assert_eq!(c.system_time(), Some(at(1_797_330_645, 123_456)));
+        assert_eq!(utc("datetime_offset").utc_offset(), Some(19_800));
+        assert_eq!(
+            utc("datetime_offset").system_time(),
+            Some(at(1_772_346_600, 0))
+        );
+        let ny = utc("carbon_ny");
+        assert_eq!((ny.hour, ny.timezone.as_str()), (9, "America/New_York"));
+        assert_eq!(ny.system_time(), None);
+        assert_eq!(utc("datetime_immutable_abbr").timezone_type, 2);
+        assert_eq!(utc("carbon_immutable_tokyo").microsecond, 500_000);
+        for name in [
+            "carbon_utc",
+            "carbon_ny",
+            "datetime_offset",
+            "datetime_immutable_abbr",
+        ] {
+            let (s, v) = fixture(name);
+            assert_eq!(
+                serialize(&DateTime::from_value(&v).unwrap().to_value()),
+                s.as_bytes()
+            );
+        }
+        let before = DateTime {
+            year: 1969,
+            month: 12,
+            day: 31,
+            hour: 23,
+            minute: 59,
+            second: 59,
+            microsecond: 500_000,
+            ..c
+        };
+        let half = std::time::Duration::from_millis(500);
+        assert_eq!(before.system_time(), Some(std::time::UNIX_EPOCH - half));
+        assert_eq!(DateTime::from_value(&fixture("collection").1), None);
+    }
+
+    #[test]
+    fn collections() {
+        let (_, c) = fixture("collection");
+        let items = c.collection_items().unwrap();
+        assert_eq!(items[0], (Key::from("a"), Value::Int(1)));
+        let (_, e) = fixture("eloquent_collection");
+        assert_eq!(e.collection_items().unwrap().len(), 3);
+        assert_eq!(fixture("carbon_utc").1.collection_items(), None);
     }
 
     #[test]
